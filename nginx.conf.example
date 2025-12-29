@@ -1,0 +1,138 @@
+# Example OpenResty configuration.
+#
+# Read the four notes below before adapting this; each corresponds to a way
+# the module can appear to work while providing no protection at all.
+
+# ---------------------------------------------------------------------------
+# 1. nginx does not pass the environment to worker processes. Only TZ survives
+#    by default. Exporting POW_SECRET in the shell or a systemd unit is not
+#    enough -- without these declarations os.getenv() returns nil in the
+#    workers and startup aborts.
+# ---------------------------------------------------------------------------
+env POW_SECRET;
+env POW_DIFFICULTY_BITS;
+env POW_EXPIRE;
+env POW_RATE_LIMIT;
+env POW_VERIFY_LIMIT;
+env POW_PROXY_MODE;
+env POW_TRUSTED_PROXIES;
+env POW_XFF_DEPTH;
+env POW_BIND_MODE;
+env POW_FAIL_MODE;
+env POW_COOKIE_SECURE;
+env POW_BYPASS_PATTERN;
+env POW_ADAPTIVE;
+env POW_ADAPTIVE_THRESHOLD;
+
+worker_processes auto;
+
+# ---------------------------------------------------------------------------
+# 2. The default error_log level is `error`, which hides everything this
+#    module reports. Events are emitted at NOTICE (security-relevant) and INFO
+#    (per-request); pick the level you actually want to see.
+# ---------------------------------------------------------------------------
+error_log /var/log/nginx/error.log notice;
+
+events {
+    worker_connections 4096;
+}
+
+http {
+    # Required when the assets are served from disk. Without it nginx labels
+    # them application/octet-stream, and browsers refuse to execute a module
+    # script with that type -- the challenge page loads and does nothing.
+    # The single-file build sets the types itself and does not need this.
+    include      mime.types;
+    default_type application/octet-stream;
+
+    # ---------------------------------------------------------------------
+    # 3. Separate zones. Sharing one means a burst of challenge ids evicts the
+    #    rate counters through LRU and rate limiting switches itself off --
+    #    silently, because eviction is not an error.
+    # ---------------------------------------------------------------------
+    lua_shared_dict pow_rate  10m;   # ~100k identities in flight
+    lua_shared_dict pow_nonce 10m;   # ~150k unredeemed challenges
+    lua_shared_dict pow_stats  1m;
+
+    lua_package_path "/opt/pow/lib/?.lua;/opt/pow/lib/?/init.lua;;";
+
+    init_by_lua_block {
+        require("pow").init()
+    }
+
+    gzip             on;
+    gzip_types       text/html text/css application/javascript application/json;
+    gzip_min_length  512;
+
+    server {
+        listen 443 ssl;
+        http2  on;
+
+        server_name example.com;
+
+        ssl_certificate     /etc/ssl/certs/example.com.pem;
+        ssl_certificate_key /etc/ssl/private/example.com.key;
+
+        # Solver assets. Content-addressed by deployment, immutable, and
+        # fetched once per client rather than once per blocked request --
+        # which is what keeps the challenge response near 1.5 KB.
+        location /__pow/ {
+            alias /opt/pow/assets/;
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            add_header X-Content-Type-Options "nosniff";
+        }
+
+        location = /__pow/verify {
+            content_by_lua_block { require("pow").verify() }
+        }
+
+        # Internal state. Restrict it: it reports zone occupancy and counters.
+        location = /__pow/status {
+            allow 127.0.0.1;
+            allow ::1;
+            deny  all;
+            content_by_lua_block { require("pow").status() }
+        }
+
+        # -----------------------------------------------------------------
+        # 4. Attach the guard to the locations you mean to protect. Applying
+        #    it at server level catches /.well-known/acme-challenge/ (breaking
+        #    certificate renewal) and your health check (taking the backend
+        #    out of rotation on a 503). Those paths are on the module's bypass
+        #    list, but anything else you rely on is not.
+        # -----------------------------------------------------------------
+        location / {
+            access_by_lua_block { require("pow").guard() }
+            proxy_pass http://backend;
+            proxy_set_header Host              $host;
+            proxy_set_header X-Real-IP         $remote_addr;
+            proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # Static assets are usually not worth gating: they are cheap to serve
+        # and a client that has one already passed the check for the page.
+        location /assets/ {
+            proxy_pass http://backend;
+        }
+    }
+
+    # Plain HTTP: redirect, and leave ACME reachable.
+    server {
+        listen 80;
+        server_name example.com;
+
+        location /.well-known/acme-challenge/ {
+            root /var/www/acme;
+        }
+
+        location / {
+            return 301 https://$host$request_uri;
+        }
+    }
+
+    upstream backend {
+        server 127.0.0.1:8080;
+        keepalive 32;
+    }
+}

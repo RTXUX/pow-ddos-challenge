@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Site mark. Served as an immutable asset, so it costs one fetch per client
+     rather than bytes on every blocked request.
+
+     The fill is explicit rather than currentColor: an <img> has no inherited
+     colour, and a brand mark should not change with the viewer's theme. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 75.946663 87.348663"
+     role="img" aria-label="">
+  <g transform="matrix(1.3333333,0,0,-1.3333333,-156.02933,329.57066)">
+    <g fill="#ff8100" transform="translate(124.022,201.5)">
+      <path d="M 0,0 H 42.96 V 21.321 L 21.48,37.01 0,21.321 Z M 49.96,-7 H -7 V 24.877 L 21.48,45.678 49.96,24.877 Z"/>
+    </g>
+    <g fill="#ff8100" transform="translate(159.3359,181.6665)">
+      <path d="M 0,0 H -7 V 29.167 H -20.5 V 0 h -7 V 36.167 H 0 Z"/>
+    </g>
+  </g>
+</svg>

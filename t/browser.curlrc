@@ -1,0 +1,9 @@
+# Headers a real Chromium navigation sends, so the fingerprinting layer
+# assigns zero extra difficulty and the tests measure the mechanism rather
+# than the heuristics.
+header = "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+header = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+header = "Accept-Language: en-US,en;q=0.9"
+header = "Accept-Encoding: gzip, deflate"
+header = "sec-ch-ua: \"Chromium\";v=\"126\", \"Not:A-Brand\";v=\"24\""
+header = "Sec-Fetch-Mode: navigate"
