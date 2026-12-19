@@ -90,7 +90,7 @@ end
 function M.claim(rid, ttl)
     local d = dicts.nonce
     if not d then
-        if on_failure("claim", "zone not configured") then return true end
+        if on_failure("claim", "zone not configured") and not enforce_approval then return true end
         return nil, "unavailable"
     end
 
@@ -154,25 +154,35 @@ function M.pending(cfg, key, rid, window, step)
         if step then d:delete(step) end
         return failed(what, err)
     end
-    local added, err = d:safe_add(key, 0, cfg.pending_ttl)
-    if not added and err ~= "exists" then return abort("pending", err) end
-    local count, why = d:incr(key, 1)
+    -- Name each pending window after its first random challenge ID. A
+    -- block can end before old challenges expire. Those challenges can
+    -- still earn an approval, but cannot settle charges in a new window.
+    local fresh, err = d:safe_add(key, rid, cfg.pending_ttl)
+    if not fresh and err ~= "exists" then return abort("window", err) end
+    local generation = fresh and rid or d:get(key)
+    if not generation then return abort("window", "expired") end
+    local counter = "count:" .. generation
+    local added, init_err = d:safe_add(counter, 0, cfg.pending_ttl)
+    if not added and init_err ~= "exists" then return abort("pending", init_err) end
+    local count, why = d:incr(counter, 1)
     if not count then return abort("pending", why) end
     if count > cfg.max_pending then
         local ok, reason = dicts.block:safe_add(key, true, cfg.block_ttl)
         if not ok and reason ~= "exists" then return abort("block", reason) end
         d:delete(key)
+        d:delete(counter)
         return false
     end
 
-    -- A receipt expires with its counter. An old solution must never
-    -- subtract from a later window, or pay off another step-up twice.
-    local ttl = d:ttl(key)
-    if not ttl or ttl <= 0 then return true end
-    if not step then ttl = math.min(ttl, window) end
-    local ok, reason = d:safe_add("due:" .. rid, 1, ttl)
+    -- Restart the window when a fully paid prefix gets a new challenge.
+    if count == 1 and not fresh then
+        d:expire(counter, cfg.pending_ttl)
+        d:expire(key, cfg.pending_ttl)
+    end
+    local ttl = step and cfg.pending_ttl or math.min(cfg.pending_ttl, window)
+    local ok, reason = d:safe_add("due:" .. generation .. ":" .. rid, 1, ttl)
     if not ok then
-        d:incr(key, -1)
+        d:incr(counter, -1)
         return abort("receipt", reason)
     end
     return true
@@ -182,11 +192,13 @@ function M.approve(cfg, key, rid, tag)
     local ok, err = dicts.approval:safe_add(tag, cfg.access_per_approval, cfg.expire)
     if not ok then return failed("approval", err) end
     local d = dicts.pending
+    local generation = d:get(key)
+    if not generation then return true end
     local original = d:get("alias:" .. rid) or rid
-    local due = "due:" .. original
+    local due = "due:" .. generation .. ":" .. original
     if d:incr(due, -1) == 0 then
         d:delete(due)
-        d:incr(key, -1)
+        d:incr("count:" .. generation, -1)
     end
     return true
 end

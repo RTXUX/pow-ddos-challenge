@@ -169,14 +169,25 @@ class Stock(unittest.TestCase):
             time.sleep(1.2)
             self.request("/", 200, cookie=cookie, extra=a)
 
+    def test_late_solution(self):
+        with self.server(False, POLICY="cerberus", MAX_PENDING=1, BLOCK_TTL=1):
+            old = self.challenge()
+            self.request("/", 403)
+            time.sleep(1.2)
+            self.challenge()
+            # The pre-block challenge is still valid, but its charge was
+            # discarded on blocking. It cannot pay down the new request.
+            self.approve(old)
+            self.request("/", 403)
+
     def test_expiry_and_failed_attempts(self):
         with self.server(True, POLICY="cerberus", MAX_PENDING=1, PENDING_TTL=1, APPROVAL_TTL=1):
             cookie = self.approve(self.challenge())
             ch = self.challenge()
             post = solution(ch)
             answer = json.loads(post)
-            wrong = next(n for n in ("00000000", "00000001", "00000002")
-                         if hashlib.sha256((ch.split(".")[3] + n).encode()).digest()[0])
+            wrong = next(f"{i:08x}" for i in itertools.count()
+                         if hashlib.sha256((ch.split(".")[3] + f"{i:08x}").encode()).digest()[0])
             answer["nonce"] = wrong
             _, headers, body = self.request("/__pow/verify", 403, json.dumps(answer))
             self.assertEqual(json.loads(body)["error"], "wrong_solution")
