@@ -36,9 +36,9 @@ t.section("the secret is mandatory")
 -- Starting with a weak or absent secret is worse than not starting: the gate
 -- looks operational while anyone able to read the source can mint sessions.
 local err = must_fail({ secret = false }, "refuses to start without a secret")
-t.ok(err:find("POW_SECRET", 1, true), "the message names the variable")
-t.ok(err:find("env POW_SECRET", 1, true),
-     "the message points at the nginx env directive")
+t.ok(err:find("secret", 1, true), "the message names the variable")
+t.ok(err:find("secret_file", 1, true),
+     "the message points at the secret file option")
 
 must_fail({ secret = "short" }, "refuses a secret under 32 bytes")
 must_fail({ secret = ("x"):rep(31) }, "refuses 31 bytes")
@@ -95,7 +95,7 @@ t.section("forwarded headers cannot be trusted by accident")
 -- from anyone who sends one. In that state a client names its own address,
 -- which defeats rate limiting and session binding together.
 err = must_fail({ proxy_mode = "proxy" }, "proxy mode without a trusted list")
-t.ok(err:find("POW_TRUSTED_PROXIES", 1, true), "the message names the variable")
+t.ok(err:find("trusted_proxies", 1, true), "the message names the variable")
 t.ok(err:find("X-Forwarded-For", 1, true), "the message names the header at risk")
 
 err = must_fail({ proxy_mode = "cloudflare" }, "cloudflare mode without a trusted list")
@@ -148,4 +148,25 @@ local a = must_load({ secret = ("a"):rep(40) }, "config A")
 local b = must_load({ secret = ("b"):rep(40) }, "config B")
 t.ok(a.k_session.ipad ~= b.k_session.ipad, "different secrets give different keys")
 
+t.section("named profiles")
+local profiles = config.profiles({
+    secret = GOOD_SECRET, rate_limit = 42,
+    profiles = { api = { policy = "cerberus", access_per_approval = 2 } },
+})
+t.eq(profiles.default.policy, "session", "default stays independent")
+t.eq(profiles.api.rate_limit, 42, "inherits explicit common values")
+t.eq(profiles.api.difficulty_bits, 8, "policy-specific defaults")
+t.eq(profiles.api.access_per_approval, 2, "named override")
+t.eq(profiles.api.verify_url, "/__pow/verify?profile=api", "verification URL")
+t.ok(profiles.api.k_session.ipad ~= profiles.default.k_session.ipad, "separate cookie keys")
+t.ok(profiles.api.k_challenge.ipad ~= profiles.default.k_challenge.ipad, "separate proof keys")
+for _, name in ipairs({ "default", "", "a/b", '"><', "a&b", "a=b", ("a"):rep(49) }) do
+    t.ok(not pcall(config.profiles, {secret = GOOD_SECRET, profiles = {[name] = {}}}),
+         "reject invalid profile " .. name)
+end
+t.ok(not pcall(config.profiles, {secret_file = "/nonexistent/pow.key"}), "missing file")
+t.ok(not pcall(config.profiles, {secret = GOOD_SECRET, secret_file = "ignored"}), "ambiguous secret")
+t.ok(not pcall(config.profiles, {secret = GOOD_SECRET, profiles = {api = {policy = "bad"}}}),
+     "invalid named settings abort startup")
+must_fail({ V4_PREFIX = 25 }, "unknown settings rejected instead of silently falling back")
 t.finish()

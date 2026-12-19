@@ -48,12 +48,18 @@ covered by the same integration suite.
 install -D pow_ddos_challenge.lua /opt/pow/pow_ddos_challenge.lua
 ```
 
-That is the whole install — the solver, worker and stylesheet are embedded and
-served from memory, so there is nothing else on disk. The file dispatches on
-the nginx phase it runs in, so it needs no `lua_package_path` and no `require`:
+The bundle embeds all solver assets. Pass its configuration once at startup.
+The file handlers then dispatch by nginx phase.
 
 ```nginx
-init_by_lua_file /opt/pow/pow_ddos_challenge.lua;
+# http context
+init_by_lua_block {
+    dofile("/opt/pow/pow_ddos_challenge.lua").init {
+        secret_file = "/etc/nginx/pow.key",
+    }
+}
+
+# server context
 
 location = /__pow/verify { content_by_lua_file /opt/pow/pow_ddos_challenge.lua; }
 location /__pow/         { content_by_lua_file /opt/pow/pow_ddos_challenge.lua; }
@@ -61,14 +67,6 @@ location / {
     access_by_lua_file /opt/pow/pow_ddos_challenge.lua;
     proxy_pass http://backend;
 }
-```
-
-It also works as an ordinary module if you prefer explicit calls:
-
-```nginx
-lua_package_path "/opt/pow/?.lua;;";
-init_by_lua_block   { require("pow_ddos_challenge").init()  }
-access_by_lua_block { require("pow_ddos_challenge").guard() }
 ```
 
 Embedded assets keep their long-lived cache headers and gain an ETag, so they
@@ -90,7 +88,11 @@ include mime.types;   # without it .js is served as octet-stream and
                       # browsers refuse to execute the module script
 
 lua_package_path "/opt/pow/lib/?.lua;/opt/pow/lib/?/init.lua;;";
-init_by_lua_block { require("pow").init() }
+init_by_lua_block {
+    require("pow").init { secret_file = "/etc/nginx/pow.key" }
+}
+
+# server context
 
 location /__pow/         { alias /opt/pow/assets/; }
 location = /__pow/verify { content_by_lua_block { require("pow").verify() } }
@@ -102,22 +104,16 @@ location / {
 
 ### Either way
 
-Adapt `nginx.conf.example`. Four things are easy to get wrong, and each one
-leaves the gate looking operational while providing nothing:
+See [nginx.conf.example](nginx.conf.example) for a complete example.
 
-### 1. Declare the environment variables
+### 1. Configure the secret
 
-nginx does not pass the environment to worker processes — only `TZ` survives.
-Exporting `POW_SECRET` in a shell or a systemd unit is **not** enough. Without
-these declarations in the **main** context, `os.getenv` returns nil in the
-workers and startup aborts:
-
-```nginx
-env POW_SECRET;
-env POW_DIFFICULTY_BITS;
-env POW_EXPIRE;
-# ... one line per variable you set
-```
+Put at least 32 random bytes in a private file readable by the nginx master.
+The gate reads the exact file contents at startup, including any newline.
+Supply its path as `secret_file`, or pass `secret` directly from a Lua config.
+The gate no longer reads environment variables. Migrate old settings into
+the table passed to `init` and reload nginx. Replace the old bundle's
+`init_by_lua_file` with the `init_by_lua_block` shown above.
 
 ### 2. Declare three separate shared zones
 
@@ -148,22 +144,67 @@ The default is `error`, which hides everything this module reports.
 
 ## Configuration
 
-| Variable | Range | Default | Notes |
+### Named profiles
+
+Top-level options configure `default`. Each entry in `profiles` inherits
+those explicit options and can override them independently. Settings are
+validated during startup. Use nginx `map` to select a profile by URI.
+
+```nginx
+# http context
+init_by_lua_block {
+    require("pow").init {
+        secret_file = "/etc/nginx/pow.key",
+        profiles = {
+            api = { policy = "cerberus", access_per_approval = 2 },
+            archive = { difficulty_bits = 22, expire = 600 },
+        },
+    }
+}
+
+map $uri $pow_profile {
+    default       default;
+    ~^/api/       api;
+    ~^/archive/   archive;
+}
+```
+
+Alternatively, put `set $pow_profile default;` in the server and
+`set $pow_profile api;` inside a protected location. Call `guard()` as
+usual. An undefined variable selects `default`. Unknown names fail closed.
+Names start with a lowercase letter and contain up to 48 lowercase letters,
+digits, hyphens or underscores. Select profiles using trusted nginx rules.
+
+Locations using one profile share approvals, blocks and limits. Different
+profiles use separate signing keys, cookie names, rate budgets, counters and
+blocklists within the same shared memory zones. Named cookies have a suffix
+such as `pow_session-api`. Query `/__pow/status?profile=api` for their counters.
+Keep the status location restricted.
+
+The browser submits to the verification URL in the page. Programmatic
+clients must use the returned `verify_url`, including any `?profile=api`
+query. Verification authenticates the profile through its signing key.
+Deploy the updated browser script together with the server code.
+
+### Settings
+
+| Option | Range | Default | Notes |
 |---|---|---|---|
-| `POW_SECRET` | ≥ 32 bytes | **required** | Startup aborts without it |
-| `POW_DIFFICULTY_BITS` | 8–28 | `20` | Leading zero bits; each step doubles the cost |
-| `POW_EXPIRE` | 60–2592000 | `86400` | Session lifetime, from the moment of solving |
-| `POW_RATE_LIMIT` | 1–100000 | `10` | Challenges issued per identity per minute |
-| `POW_VERIFY_LIMIT` | 1–100000 | `30` | Verification attempts per identity per minute |
-| `POW_PROXY_MODE` | `direct`/`proxy`/`cloudflare` | `direct` | Where the client address comes from |
-| `POW_TRUSTED_PROXIES` | CIDR list, or `cloudflare` | empty | Required by both proxy modes |
-| `POW_XFF_DEPTH` | 1–8 | `1` | Trusted hops, counted from the right |
-| `POW_BIND_MODE` | `prefix`/`exact`/`none` | `prefix` | Granularity of session binding |
-| `POW_FAIL_MODE` | `open`/`closed` | `closed` | Behaviour when a shared zone fails |
-| `POW_COOKIE_SECURE` | `auto`/`on`/`off` | `auto` | `auto` follows the scheme, honouring `X-Forwarded-Proto` from a trusted proxy |
-| `POW_BYPASS_PATTERN` | Lua pattern | empty | Extra paths to leave ungated |
-| `POW_ADAPTIVE` | `on`/`off` | `off` | Raise difficulty automatically under load |
-| `POW_ADAPTIVE_THRESHOLD` | 1–1000000 | `50` | Issues per second before difficulty climbs |
+| `secret_file` or `secret` | ≥ 32 bytes | **required** | Specify one |
+| `policy` | `session` or `cerberus` | `session` | Admission policy |
+| `difficulty_bits` | 8–28 | `20` | Leading zero bits; each step doubles the cost |
+| `expire` | 60–2592000 | `86400` | Session lifetime, from the moment of solving |
+| `rate_limit` | 1–100000 | `10` | Challenges issued per identity per minute |
+| `verify_limit` | 1–100000 | `30` | Verification attempts per identity per minute |
+| `proxy_mode` | `direct`/`proxy`/`cloudflare` | `direct` | Where the client address comes from |
+| `trusted_proxies` | CIDR list, or `cloudflare` | empty | Required by both proxy modes |
+| `xff_depth` | 1–8 | `1` | Trusted hops, counted from the right |
+| `bind_mode` | `prefix`/`exact`/`none` | `prefix` | Granularity of session binding |
+| `fail_mode` | `open`/`closed` | `closed` | Behaviour when a shared zone fails |
+| `cookie_secure` | `auto`/`on`/`off` | `auto` | `auto` follows the scheme, honouring `X-Forwarded-Proto` from a trusted proxy |
+| `bypass_pattern` | Lua pattern | empty | Extra paths to leave ungated |
+| `adaptive` | `on`/`off` | `off` | Raise difficulty automatically under load |
+| `adaptive_threshold` | 1–1000000 | `50` | Issues per second before difficulty climbs |
 
 For the default session policy, out-of-range numbers are clamped and logged. Values that do
 not parse fall back to the default. Configurations that cannot be made safe —
@@ -172,19 +213,15 @@ abort startup rather than degrade.
 
 ## Cerberus policy
 
-Set `POW_POLICY=cerberus` to use the admission rules from Cerberus v0.6.0
+Set `policy = "cerberus"` to use the admission rules from Cerberus v0.6.0
 (`48691fd`). The default `session` policy preserves the flow above. Both
 policies use this project's SHA-256 solver, HMAC, verification endpoint,
 and cookie names. Cerberus BLAKE3 proofs and JWTs are incompatible.
 
 Keep the existing three zones and add these declarations. The sizes are
-examples. See [nginx.conf.example](nginx.conf.example) for the full set of
-environment declarations.
+examples.
 
 ```nginx
-# main context, with POW_POLICY=cerberus exported before nginx starts
-env POW_POLICY;
-
 # http context
 lua_shared_dict pow_pending  10m;
 lua_shared_dict pow_block     2m;
@@ -196,7 +233,7 @@ by default. The first page reload spends one use. A signed `s2` cookie
 identifies the approval and solved difficulty. Its fingerprint includes
 the exact resolved IP, User-Agent and Accept-Language. Send the same values
 on challenge, verification and subsequent requests. Switching policies
-requires a new solve. The session settings `POW_BIND_MODE`, `POW_EXPIRE`,
+requires a new solve. The session settings `bind_mode`, `expire`,
 header suspicion scoring and adaptive difficulty apply only to `session`.
 
 An issued challenge counts against the client's IP prefix. A correct answer
@@ -207,18 +244,18 @@ The existing bypass list and unguarded locations stay outside this policy.
 The issue and verification rate limits still apply independently. A 429
 does not issue a challenge or increase the pending count.
 
-| Environment setting | Default in Cerberus mode | Meaning |
+| Option | Default in Cerberus mode | Meaning |
 |---|---|---|
-| `POW_DIFFICULTY_BITS` | 8 | Baseline in leading zero bits, 8–28 |
-| `POW_MAX_DIFFICULTY_BITS` | 24 or the baseline if higher | Cap, baseline through 28 |
-| `POW_ACCESS_PER_APPROVAL` | 8 | Positive request budget per solve |
-| `POW_APPROVAL_TTL` | 3600 | Approval and cookie lifetime in seconds |
-| `POW_MAX_PENDING` | 128 | Outstanding charges allowed per prefix |
-| `POW_PENDING_TTL` | 3600 | Pending window and step-up tracking time in seconds |
-| `POW_BLOCK_TTL` | 86400 | Block time in seconds |
-| `POW_V4_PREFIX` / `POW_V6_PREFIX` | 32 / 64 | Block prefixes, 1–32 and 1–64 respectively |
-| `POW_DROP` | `off` | `on` closes blocked requests with nginx 444, otherwise HTTP 403 |
-| `POW_HEADER_NAME` | `X-Cerberus-Status` | Reports PASS, CHALLENGE, FAIL, BLOCKED or DISABLED |
+| `difficulty_bits` | 8 | Baseline in leading zero bits, 8–28 |
+| `max_difficulty_bits` | 24 or the baseline if higher | Cap, baseline through 28 |
+| `access_per_approval` | 8 | Positive request budget per solve |
+| `approval_ttl` | 3600 | Approval and cookie lifetime in seconds |
+| `max_pending` | 128 | Outstanding charges allowed per prefix |
+| `pending_ttl` | 3600 | Pending window and step-up tracking time in seconds |
+| `block_ttl` | 86400 | Block time in seconds |
+| `v4_prefix` / `v6_prefix` | 32 / 64 | Block prefixes, 1–32 and 1–64 respectively |
+| `drop` | `off` | `on` closes blocked requests with nginx 444, otherwise HTTP 403 |
+| `header_name` | `X-Cerberus-Status` | Reports PASS, CHALLENGE, FAIL, BLOCKED or DISABLED |
 
 TTL values accept 1–2592000 seconds. Invalid policy thresholds abort startup.
 Cerberus counts two bits per difficulty unit. Multiply its settings by two
@@ -229,7 +266,7 @@ Cerberus difficulty of 6 corresponds to 12 bits.
 
 Use the following locations with either installation. The split tree uses
 `require("pow")` and the bundle uses `require("pow.init")` after
-`init_by_lua_file`. The example assumes an nginx `map` or another trusted
+`init_by_lua_block`. The example assumes an nginx `map` or another trusted
 source sets `$risk_bits`.
 
 ```nginx
@@ -263,7 +300,7 @@ prefix counters, outstanding challenges and repeated step-ups, `pow_block`
 for blocked prefixes and `pow_approval` for live approval IDs. Check
 `/__pow/status` for capacity and `store_failure`. In Cerberus mode, failure
 to allocate policy state or a replay marker returns 503 even with
-`POW_FAIL_MODE=open`. This prevents new entries from evicting live state.
+`fail_mode = "open"`. This prevents new entries from evicting live state.
 
 ## Choosing a difficulty
 
@@ -285,19 +322,20 @@ derived from the difficulty, so it always leaves room for a slow device — but
 past roughly 24 bits the wait becomes the visible cost of visiting the site.
 
 Rough guidance: `20` for general traffic, `22`–`24` for an API or while under
-pressure. Prefer turning on `POW_ADAPTIVE` over setting a high fixed
+pressure. Prefer turning on `adaptive` over setting a high fixed
 difficulty; it charges more only when there is actually a flood.
 
 ## Running behind a proxy
 
-Both proxy modes require `POW_TRUSTED_PROXIES`, and the module refuses to
+Both proxy modes require `trusted_proxies`, and the module refuses to
 start without it. The check is on the immediate peer: a forwarded header is
 only honoured when `remote_addr` is inside the trusted list.
 
-```nginx
-env POW_PROXY_MODE;      # proxy
-env POW_TRUSTED_PROXIES; # 10.0.0.0/8
-env POW_XFF_DEPTH;       # 1
+```lua
+-- Inside the init table or a named profile
+proxy_mode = "proxy",
+trusted_proxies = "10.0.0.0/8",
+xff_depth = 1,
 ```
 
 `X-Forwarded-For` is read **from the right**. Proxies append, so with one
@@ -306,7 +344,7 @@ its left was supplied by the client. Reading the leftmost entry — the usual
 mistake — means the client names its own address, which defeats rate limiting
 and session binding together.
 
-For Cloudflare, `POW_TRUSTED_PROXIES=cloudflare` loads the published ranges
+For Cloudflare, `trusted_proxies = "cloudflare"` loads the published ranges
 from `lib/pow/cidr/cloudflare.lua`. **Refresh it on a schedule** with
 `tools/update-cf-ips.sh`: a stale list either stops trusting real edge nodes
 (collapsing every visitor into one rate-limit bucket) or keeps trusting a range
@@ -314,7 +352,7 @@ Cloudflare has released.
 
 ## Session binding (session policy)
 
-`POW_BIND_MODE` decides what a session is tied to.
+`bind_mode` decides what a session is tied to.
 
 - **`prefix`** (default) — IPv4 /24, IPv6 /64. A phone moving between Wi-Fi and
   LTE, or any IPv6 host with privacy extensions, keeps its session. The cost is
@@ -409,7 +447,7 @@ It is **not**:
 
 - **A defence against a determined targeted attacker.** A botnet of 100k hosts
   pays 100k times and gets 100k sessions. That is inherent to the scheme; the
-  only lever is a shorter `POW_EXPIRE`, which costs real users too.
+  only lever is a shorter `expire`, which costs real users too.
 - **Bot detection.** The header heuristics adjust difficulty by a few bits and
   never block. Client-side fingerprinting is collected for logging only and has
   no effect on verification — an attacker controls that code, so treating it as

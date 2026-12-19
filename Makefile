@@ -27,9 +27,9 @@ bundle:
 
 ## The same integration suite, run against the single file instead of the tree.
 test-bundle: bundle
-	@$(RUN) -e POW_TEST_CONF=t/nginx-bundle.conf $(IMAGE_OR) sh t/run.sh
+	@$(RUN) $(IMAGE_OR) sh t/run.sh t/nginx-bundle.conf
 
-## Solver throughput on this machine, for choosing POW_DIFFICULTY_BITS.
+## Solver throughput on this machine, for choosing difficulty_bits.
 bench:
 	@$(RUN) $(IMAGE_NODE) node tools/bench.js
 

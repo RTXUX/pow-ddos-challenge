@@ -98,13 +98,6 @@ emit([[
 -- Install: copy this file anywhere nginx can read it. Nothing else is needed --
 -- the solver, worker and stylesheet are embedded and served from memory.
 --
--- nginx.conf, main context (nginx does not pass the environment to worker
--- processes without these, and startup aborts if POW_SECRET does not arrive):
---
---     env POW_SECRET;
---     env POW_DIFFICULTY_BITS;
---     ... one line per variable you set
---
 -- http context:
 --
 --     include      mime.types;
@@ -117,7 +110,12 @@ emit([[
 --     error_log /var/log/nginx/error.log notice;   # the default hides this
 --                                                  # module's events entirely
 --
---     init_by_lua_file /opt/pow/pow_ddos_challenge.lua;
+--     init_by_lua_block {
+--         dofile("/opt/pow/pow_ddos_challenge.lua").init {
+--             secret_file = "/etc/nginx/pow.key",
+--             profiles = { api = { difficulty_bits = 22 } },
+--         }
+--     }
 --
 -- server context:
 --
@@ -137,19 +135,14 @@ emit([[
 --         deny  all;
 --         content_by_lua_block { require("pow.init").status() }
 --     }
---     location / {
+--     location /api/ {
+--         set $pow_profile api;
 --         access_by_lua_file /opt/pow/pow_ddos_challenge.lua;
 --         proxy_pass http://backend;
 --     }
 --
--- This chunk dispatches on the nginx phase it runs in, so one file serves
--- every hook with no lua_package_path and no require.
---
--- It also works as an ordinary module if you prefer explicit calls:
---
---     lua_package_path "/opt/pow/?.lua;;";
---     init_by_lua_block { require("pow_ddos_challenge").init() }
---     access_by_lua_block { require("pow_ddos_challenge").guard() }
+-- Use init_by_lua_block for configuration. See nginx.conf.example for
+-- the extra shared zones needed by profiles using the Cerberus policy.
 ]])
 
 emit([[
@@ -206,14 +199,10 @@ emit([[
 
 local pow = require("pow.init")
 
--- Dispatch on the phase this chunk is running in. init() is idempotent, so
--- combining the file-directive style with an explicit call is harmless.
+-- In the init phase the caller passes its settings to the returned module.
 local phase = ngx.get_phase()
 
-if phase == "init" then
-    pow.init()
-
-elseif phase == "access" then
+if phase == "access" then
     pow.guard()
 
 elseif phase == "content" then
@@ -234,7 +223,7 @@ elseif phase == "content" then
         --         content_by_lua_block { require("pow.init").status() }
         --     }
         --
-        -- require("pow.init") needs no lua_package_path: init_by_lua_file has
+        -- require("pow.init") needs no lua_package_path: init_by_lua_block has
         -- already populated package.preload.
         pow.asset()
     else

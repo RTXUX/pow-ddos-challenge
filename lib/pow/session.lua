@@ -105,7 +105,7 @@ end
 -- something worth depending on.
 function M.read(cfg, headers, forwarded_ok)
     local secure = is_secure(cfg, headers, forwarded_ok)
-    return M.from_header(headers, M.cookie_name(secure)), secure
+    return M.from_header(headers, M.cookie_name(secure) .. (cfg.cookie_suffix or "")), secure
 end
 
 function M.from_header(headers, name)
@@ -121,7 +121,7 @@ end
 
 function M.set_cookie(cfg, token, secure)
     local parts = {
-        M.cookie_name(secure), "=", token,
+        M.cookie_name(secure), cfg.cookie_suffix or "", "=", token,
         "; Path=/; Max-Age=", token == "" and 0 or cfg.expire,
         "; HttpOnly; SameSite=Lax",
     }

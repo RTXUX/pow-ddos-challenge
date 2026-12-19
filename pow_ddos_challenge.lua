@@ -6,13 +6,6 @@
 -- Install: copy this file anywhere nginx can read it. Nothing else is needed --
 -- the solver, worker and stylesheet are embedded and served from memory.
 --
--- nginx.conf, main context (nginx does not pass the environment to worker
--- processes without these, and startup aborts if POW_SECRET does not arrive):
---
---     env POW_SECRET;
---     env POW_DIFFICULTY_BITS;
---     ... one line per variable you set
---
 -- http context:
 --
 --     include      mime.types;
@@ -25,7 +18,12 @@
 --     error_log /var/log/nginx/error.log notice;   # the default hides this
 --                                                  # module's events entirely
 --
---     init_by_lua_file /opt/pow/pow_ddos_challenge.lua;
+--     init_by_lua_block {
+--         dofile("/opt/pow/pow_ddos_challenge.lua").init {
+--             secret_file = "/etc/nginx/pow.key",
+--             profiles = { api = { difficulty_bits = 22 } },
+--         }
+--     }
 --
 -- server context:
 --
@@ -45,19 +43,14 @@
 --         deny  all;
 --         content_by_lua_block { require("pow.init").status() }
 --     }
---     location / {
+--     location /api/ {
+--         set $pow_profile api;
 --         access_by_lua_file /opt/pow/pow_ddos_challenge.lua;
 --         proxy_pass http://backend;
 --     }
 --
--- This chunk dispatches on the nginx phase it runs in, so one file serves
--- every hook with no lua_package_path and no require.
---
--- It also works as an ordinary module if you prefer explicit calls:
---
---     lua_package_path "/opt/pow/?.lua;;";
---     init_by_lua_block { require("pow_ddos_challenge").init() }
---     access_by_lua_block { require("pow_ddos_challenge").guard() }
+-- Use init_by_lua_block for configuration. See nginx.conf.example for
+-- the extra shared zones needed by profiles using the Cerberus policy.
 
 local preload = package.preload
 
@@ -716,7 +709,7 @@ end
 
 -- nil / NaN / "abc" all fall back to the default. Values that parse but sit
 -- outside the supported range are clamped rather than defaulted, because an
--- operator who wrote POW_EXPIRE=99999999 meant "very long", not "one day".
+-- operator who wrote expire=99999999 meant "very long", not "one day".
 local function clamp_int(raw, name, default)
     if raw == nil or raw == "" then return default end
     local v = tonumber(raw)
@@ -778,7 +771,7 @@ local function build_trusted(raw)
     if #bad > 0 then
         -- Refusing to start on a typo is the point: silently dropping one
         -- entry means the operator believes a proxy is trusted when it is not.
-        fatal("POW_TRUSTED_PROXIES contains unparsable entries: %s",
+        fatal("trusted_proxies contains unparsable entries: %s",
               table.concat(bad, ", "))
     end
     return compiled
@@ -788,7 +781,7 @@ local function validate_pattern(p)
     if not p or p == "" then return nil end
     local ok, err = pcall(string.find, "sample/uri", p)
     if not ok then
-        fatal("POW_BYPASS_PATTERN is not a valid Lua pattern: %s", tostring(err))
+        fatal("bypass_pattern is not a valid Lua pattern: %s", tostring(err))
     end
     return p
 end
@@ -797,14 +790,13 @@ end
 
 -- Cerberus thresholds change who gets blocked, so reject typos instead
 -- of clamping them into a potentially much broader block.
-local function load_policy(cfg, get)
+local function load_policy(cfg, opts)
     local function integer(key, default, lo, hi)
-        local name = "POW_" .. key:upper()
-        local raw = get(name, key)
+        local raw = opts[key]
         if raw == nil or raw == "" then return default end
         local n = tonumber(raw)
         if not n or n % 1 ~= 0 or n < lo or n > hi then
-            fatal("%s must be an integer between %d and %d", name, lo, hi)
+            fatal("%s must be an integer between %d and %d", key, lo, hi)
         end
         return n
     end
@@ -819,101 +811,102 @@ local function load_policy(cfg, get)
     cfg.expire = integer("approval_ttl", 3600, 1, 2592000)
     cfg.v4_prefix = integer("v4_prefix", 32, 1, 32)
     cfg.v6_prefix = integer("v6_prefix", 64, 1, 64)
-    cfg.drop = pick_enum(get("POW_DROP", "drop"), "drop", "off") == "on"
-    cfg.header_name = get("POW_HEADER_NAME", "header_name") or "X-Cerberus-Status"
-    if not cfg.header_name:match("^[%w%-]+$") then fatal("invalid POW_HEADER_NAME") end
+    cfg.drop = opts.drop == true or pick_enum(opts.drop or "off", "drop", "off") == "on"
+    cfg.header_name = opts.header_name or "X-Cerberus-Status"
+    if not cfg.header_name:match("^[%w%-]+$") then fatal("invalid header_name") end
 end
 
--- `opts` overrides the environment; it exists so the specs can build a
--- configuration without mutating process state.
-function M.load(opts)
-    opts = opts or {}
-    local function get(env_name, key)
-        local v = opts[key]
-        if v ~= nil then return v end
-        return os.getenv(env_name)
+local function read_secret(opts)
+    if opts.secret_file then
+        if opts.secret ~= nil then fatal("choose either secret or secret_file") end
+        local file, err = io.open(opts.secret_file, "rb")
+        if not file then fatal("cannot open secret_file: %s", err) end
+        local secret = file:read("*a")
+        file:close()
+        return secret
+    end
+    return opts.secret
+end
+
+local EXTRA_KEYS = {
+    secret = true, secret_file = true, trusted_proxies = true, bypass_pattern = true,
+    max_difficulty_bits = true, access_per_approval = true, max_pending = true,
+    pending_ttl = true, block_ttl = true, approval_ttl = true, v4_prefix = true,
+    v6_prefix = true, drop = true, header_name = true,
+}
+
+-- Compile each profile once. Request handlers never mutate these tables.
+function M.load(opts, name)
+    name = name or "default"
+    if type(name) ~= "string" or #name > 48 or not name:match("^[a-z][a-z0-9_%-]*$") then
+        fatal("invalid profile name %q", tostring(name))
+    end
+    for key in pairs(opts) do
+        if DEFAULTS[key] == nil and not EXTRA_KEYS[key] then
+            fatal("unknown setting %q in profile %s", tostring(key), name)
+        end
+    end
+    local secret = read_secret(opts)
+    if type(secret) ~= "string" or #secret < MIN_SECRET_BYTES then
+        fatal("secret must contain at least %d bytes, set secret_file or secret in init_by_lua_block",
+              MIN_SECRET_BYTES)
     end
 
-    local secret = get("POW_SECRET", "secret")
-    if not secret or #secret < MIN_SECRET_BYTES then
-        fatal("POW_SECRET is missing or shorter than %d bytes (got %d).\n" ..
-              "  nginx does not pass the environment to worker processes: the\n" ..
-              "  variable must be declared with `env POW_SECRET;` in the main\n" ..
-              "  context of nginx.conf, not only exported in the shell.",
-              MIN_SECRET_BYTES, secret and #secret or 0)
-    end
-
-    local cfg = {}
-    cfg.policy = pick_enum(get("POW_POLICY", "policy"), "policy", DEFAULTS.policy)
+    local cfg = { name = name }
+    cfg.cookie_suffix = name == "default" and "" or "-" .. name
+    cfg.verify_url = "/__pow/verify" .. (name == "default" and "" or "?profile=" .. name)
+    cfg.policy = pick_enum(opts.policy, "policy", DEFAULTS.policy)
     if cfg.policy == "cerberus" then
-        load_policy(cfg, get)
+        load_policy(cfg, opts)
     else
-        cfg.difficulty_bits = clamp_int(get("POW_DIFFICULTY_BITS", "difficulty_bits"),
-                                        "difficulty_bits", DEFAULTS.difficulty_bits)
-        cfg.expire = clamp_int(get("POW_EXPIRE", "expire"), "expire", DEFAULTS.expire)
+        cfg.difficulty_bits = clamp_int(opts.difficulty_bits, "difficulty_bits", DEFAULTS.difficulty_bits)
+        cfg.expire = clamp_int(opts.expire, "expire", DEFAULTS.expire)
     end
-
-    for _, k in ipairs({ "rate_limit",
-                         "verify_limit", "xff_depth", "adaptive_threshold" }) do
-        local env_name = "POW_" .. k:upper()
-        cfg[k] = clamp_int(get(env_name, k), k, DEFAULTS[k])
+    for _, k in ipairs({ "rate_limit", "verify_limit", "xff_depth", "adaptive_threshold" }) do
+        cfg[k] = clamp_int(opts[k], k, DEFAULTS[k])
     end
-
-    cfg.proxy_mode = pick_enum(get("POW_PROXY_MODE", "proxy_mode"),
-                               "proxy_mode", DEFAULTS.proxy_mode)
-    cfg.bind_mode  = pick_enum(get("POW_BIND_MODE", "bind_mode"),
-                               "bind_mode", DEFAULTS.bind_mode)
-    cfg.fail_mode  = pick_enum(get("POW_FAIL_MODE", "fail_mode"),
-                               "fail_mode", DEFAULTS.fail_mode)
-
-    -- `auto` keeps the module usable behind a TLS-terminating proxy that
-    -- forwards over plain HTTP, where ngx.var.scheme says "http" even though
-    -- the client is on TLS. Pinning it to `on` there would issue a Secure
-    -- cookie the browser stores but nginx never sees again.
-    cfg.cookie_secure = pick_enum(get("POW_COOKIE_SECURE", "cookie_secure"),
-                                  "cookie_secure", DEFAULTS.cookie_secure)
-
-    local adaptive = get("POW_ADAPTIVE", "adaptive")
-    cfg.adaptive = (adaptive == true) or (adaptive == "on") or (adaptive == "1")
-
-    cfg.trusted = build_trusted(get("POW_TRUSTED_PROXIES", "trusted_proxies"))
-
-    -- The one combination that must never be reachable: trusting forwarded
-    -- headers from anyone who sends them. In that state the client names its
-    -- own address, which nullifies rate limiting and session binding at once.
+    for _, k in ipairs({ "proxy_mode", "bind_mode", "fail_mode", "cookie_secure" }) do
+        cfg[k] = pick_enum(opts[k], k, DEFAULTS[k])
+    end
+    cfg.adaptive = opts.adaptive == true or opts.adaptive == "on" or opts.adaptive == "1"
+    cfg.trusted = build_trusted(opts.trusted_proxies)
     if cfg.proxy_mode ~= "direct" and #cfg.trusted == 0 then
-        fatal("POW_PROXY_MODE=%s requires POW_TRUSTED_PROXIES to be set.\n" ..
-              "  Without it any client could set its own address via %s.",
-              cfg.proxy_mode,
-              cfg.proxy_mode == "cloudflare" and "CF-Connecting-IP"
-                                              or "X-Forwarded-For")
+        fatal("proxy_mode=%s requires trusted_proxies before trusting %s", cfg.proxy_mode,
+              cfg.proxy_mode == "cloudflare" and "CF-Connecting-IP" or "X-Forwarded-For")
     end
     if cfg.proxy_mode == "direct" and #cfg.trusted > 0 then
-        ngx.log(ngx.WARN, "[PoW] POW_TRUSTED_PROXIES is set but ",
-                          "POW_PROXY_MODE=direct; forwarded headers stay ignored")
+        ngx.log(ngx.WARN, "[PoW] trusted_proxies ignored in direct mode")
     end
+    cfg.bypass_pattern = validate_pattern(opts.bypass_pattern)
+    cfg.dict_rate = opts.dict_rate or DEFAULTS.dict_rate
+    cfg.dict_nonce = opts.dict_nonce or DEFAULTS.dict_nonce
+    cfg.dict_stats = opts.dict_stats or DEFAULTS.dict_stats
 
-    cfg.bypass_pattern = validate_pattern(get("POW_BYPASS_PATTERN", "bypass_pattern"))
-
-    cfg.dict_rate  = get("POW_DICT_RATE", "dict_rate")   or DEFAULTS.dict_rate
-    cfg.dict_nonce = get("POW_DICT_NONCE", "dict_nonce") or DEFAULTS.dict_nonce
-    cfg.dict_stats = get("POW_DICT_STATS", "dict_stats") or DEFAULTS.dict_stats
-
-    -- Domain-separated subkeys. A tag minted for a session must never verify
-    -- as a challenge signature, whatever the field layout happens to be.
-    cfg.k_session   = crypto.prepare_key(crypto.hmac_sha256(secret, "pow/session/v1"))
-    cfg.k_challenge = crypto.prepare_key(crypto.hmac_sha256(secret, "pow/challenge/v1"))
-
-    M.cfg = cfg
+    -- Preserve default keys. Named profiles can share a secret without
+    -- accepting each other's proofs, even if the verifier URL is changed.
+    local scope = name == "default" and "" or "/" .. name
+    cfg.k_session = crypto.prepare_key(crypto.hmac_sha256(secret, "pow/session/v1" .. scope))
+    cfg.k_challenge = crypto.prepare_key(crypto.hmac_sha256(secret, "pow/challenge/v1" .. scope))
     return cfg
 end
 
-function M.get()
-    if not M.cfg then
-        fatal("configuration not loaded; call require(\"pow.config\").load() " ..
-              "from init_by_lua_block")
+function M.profiles(opts)
+    opts = opts or {}
+    local defaults = {}
+    for k, v in pairs(opts) do
+        if k ~= "profiles" and k ~= "secret_file" then defaults[k] = v end
     end
-    return M.cfg
+    defaults.secret = read_secret(opts)
+    local profiles = { default = M.load(defaults) }
+    for name, overrides in pairs(opts.profiles or {}) do
+        if name == "default" then fatal("default is reserved for top-level settings") end
+        local settings = {}
+        for k, v in pairs(defaults) do settings[k] = v end
+        if overrides.secret_file then settings.secret = nil end
+        for k, v in pairs(overrides) do settings[k] = v end
+        profiles[name] = M.load(settings, name)
+    end
+    return profiles
 end
 
 M.DEFAULTS = DEFAULTS
@@ -931,10 +924,10 @@ preload["pow.identity"] = function(...)
 -- Two distinct notions come out of here and they must not be conflated:
 --
 --   bind     -- what a session and a challenge are cryptographically tied to.
---               Follows POW_BIND_MODE and may be empty.
+--               Follows bind_mode and may be empty.
 --   rate_key -- what rate limiting counts against. Always derived from the
 --               network prefix, regardless of bind mode, because
---               POW_BIND_MODE=none must not collapse every client in the world
+--               bind_mode=none must not collapse every client in the world
 --               into one shared counter.
 
 local ipaddr = require "pow.ipaddr"
@@ -983,14 +976,14 @@ local function resolve_ip(cfg, headers)
     if cfg.proxy_mode == "direct" then
         if headers["x-forwarded-for"] or headers["cf-connecting-ip"] then
             warn_throttled("direct_fwd",
-                "forwarded headers present but POW_PROXY_MODE=direct, ignoring")
+                "forwarded headers present but proxy_mode=direct, ignoring")
         end
         return peer, false
     end
 
     if not ipaddr.match_any(peer, cfg.trusted) then
         warn_throttled("untrusted_peer",
-            "forwarded headers from peer outside POW_TRUSTED_PROXIES (" ..
+            "forwarded headers from peer outside trusted_proxies (" ..
             peer .. "), ignoring")
         return peer, false
     end
@@ -1084,17 +1077,15 @@ local RATE_WINDOW  = 60     -- seconds
 local BUCKET_TTL   = 120    -- two windows, so the previous bucket survives
 local STATS_TTL    = 0      -- counters never expire on their own
 
-local dicts = { rate = nil, nonce = nil, stats = nil }
-local fail_mode = "closed"
-local enforce_approval
+M.__index = M
 
---------------------------------------------------------------------------
-
--- Returns the list of zone names that are missing, so the caller can decide
--- whether that is fatal. It is: see init.lua.
-function M.init(cfg)
-    fail_mode = cfg.fail_mode
-    enforce_approval = cfg.policy == "cerberus"
+function M.new(cfg)
+    local self = setmetatable({
+        dicts = {},
+        prefix = cfg.name == "default" and "" or "@" .. cfg.name .. ":",
+        fail_mode = cfg.fail_mode,
+        enforce_approval = cfg.policy == "cerberus",
+    }, M)
     local shared = ngx.shared or {}
     local missing = {}
 
@@ -1109,19 +1100,19 @@ function M.init(cfg)
         wanted.block = "pow_block"
     end
     for key, name in pairs(wanted) do
-        dicts[key] = shared[name]
-        if not dicts[key] then missing[#missing + 1] = name end
+        self.dicts[key] = shared[name]
+        if not self.dicts[key] then missing[#missing + 1] = name end
     end
-    return missing
+    return self, missing
 end
 
 -- What to do when the backing store cannot answer. `closed` is the default:
 -- an unenforceable gate should say so rather than wave everything through.
-local function on_failure(what, err)
+function M:on_failure(what, err)
     ngx.log(ngx.ERR, "[PoW] store failure in ", what, ": ", tostring(err),
-                     " (fail_mode=", fail_mode, ")")
-    M.bump("store_failure")
-    return fail_mode == "open"
+                     " (fail_mode=", self.fail_mode, ")")
+    self:bump("store_failure")
+    return self.fail_mode == "open"
 end
 
 --------------------------------------------------------------------------
@@ -1133,16 +1124,16 @@ end
 -- through across a bucket boundary, which is precisely when a flood arrives.
 --
 -- Returns: allowed (boolean), estimate (number)
-function M.rate_check(kind, key, limit)
-    local d = dicts.rate
-    if not d then return on_failure("rate_check", "zone not configured"), 0 end
+function M:rate_check(kind, key, limit)
+    local d = self.dicts.rate
+    if not d then return self:on_failure("rate_check", "zone not configured"), 0 end
 
     local now  = ngx.now()
     local slot = math.floor(now / RATE_WINDOW)
-    local base = kind .. ":" .. key .. ":"
+    local base = self.prefix .. kind .. ":" .. key .. ":"
 
     local cur, err = d:incr(base .. slot, 1, 0, BUCKET_TTL)
-    if not cur then return on_failure("rate_check", err), 0 end
+    if not cur then return self:on_failure("rate_check", err), 0 end
 
     local prev = d:get(base .. (slot - 1)) or 0
     local carry = 1 - ((now % RATE_WINDOW) / RATE_WINDOW)
@@ -1160,27 +1151,27 @@ end
 -- proof-of-work verification sitting between the two halves.
 --
 -- Returns: true | false,"replay" | nil,err
-function M.claim(rid, ttl)
-    local d = dicts.nonce
+function M:claim(rid, ttl)
+    local d = self.dicts.nonce
     if not d then
-        if on_failure("claim", "zone not configured") and not enforce_approval then return true end
+        if self:on_failure("claim", "zone not configured") and not self.enforce_approval then return true end
         return nil, "unavailable"
     end
 
-    local add = enforce_approval and d.safe_add or d.add
-    local ok, err = add(d, "n:" .. rid, 1, ttl)
+    -- Session and Cerberus profiles can share this zone. Never evict a live claim.
+    local ok, err = d:safe_add(self.prefix .. "n:" .. rid, 1, ttl)
     if ok then return true end
     if err == "exists" then return false, "replay" end
 
-    if on_failure("claim", err) and not enforce_approval then return true end
+    if self:on_failure("claim", err) and not self.enforce_approval then return true end
     return nil, err
 end
 
 -- Releases a claim taken before verification, so an honest client that
 -- submitted a wrong answer does not burn its challenge.
-function M.release(rid)
-    local d = dicts.nonce
-    if d then d:delete("n:" .. rid) end
+function M:release(rid)
+    local d = self.dicts.nonce
+    if d then d:delete(self.prefix .. "n:" .. rid) end
 end
 
 --------------------------------------------------------------------------
@@ -1188,44 +1179,47 @@ end
 -- space. An allocation failure must not issue an untracked approval.
 --------------------------------------------------------------------------
 
-function M.blocked(key)
-    return dicts.block:get(key) ~= nil
+function M:blocked(key)
+    return self.dicts.block:get(self.prefix .. key) ~= nil
 end
 
-function M.has_approval(tag)
-    return (dicts.approval:get(tag) or 0) > 0
+function M:has_approval(tag)
+    return (self.dicts.approval:get(self.prefix .. tag) or 0) > 0
 end
 
-function M.spend(tag)
+function M:spend(tag)
     -- No initial value: a missing or expired counter cannot be recreated.
-    local left = dicts.approval:incr(tag, -1)
+    local left = self.dicts.approval:incr(self.prefix .. tag, -1)
     return left and left >= 0
 end
 
-local function failed(what, err)
-    on_failure(what, err)
+function M:failed(what, err)
+    self:on_failure(what, err)
     return nil
 end
 
 -- One pending charge per unauthenticated issue, or per live approval
 -- and target difficulty. Repeated step-ups still get fresh challenges.
-function M.pending(cfg, key, rid, window, step)
-    local d = dicts.pending
+function M:pending(cfg, key, rid, window, step)
+    key = self.prefix .. key
+    rid = self.prefix .. rid
+    local d = self.dicts.pending
     if step then
+        step = self.prefix .. step
         local first, err = d:safe_add(step, rid, cfg.pending_ttl)
         if not first then
-            if err ~= "exists" then return failed("step", err) end
+            if err ~= "exists" then return self:failed("step", err) end
             local original = d:get(step)
-            if not original then return failed("step", "expired") end
+            if not original then return self:failed("step", "expired") end
             local ok, why = d:safe_add("alias:" .. rid, original, window)
-            if not ok then return failed("alias", why) end
+            if not ok then return self:failed("alias", why) end
             return true
         end
     end
 
     local function abort(what, err)
         if step then d:delete(step) end
-        return failed(what, err)
+        return self:failed(what, err)
     end
     -- Name each pending window after its first random challenge ID. A
     -- block can end before old challenges expire. Those challenges can
@@ -1240,7 +1234,7 @@ function M.pending(cfg, key, rid, window, step)
     local count, why = d:incr(counter, 1)
     if not count then return abort("pending", why) end
     if count > cfg.max_pending then
-        local ok, reason = dicts.block:safe_add(key, true, cfg.block_ttl)
+        local ok, reason = self.dicts.block:safe_add(key, true, cfg.block_ttl)
         if not ok and reason ~= "exists" then return abort("block", reason) end
         d:delete(key)
         d:delete(counter)
@@ -1261,10 +1255,12 @@ function M.pending(cfg, key, rid, window, step)
     return true
 end
 
-function M.approve(cfg, key, rid, tag)
-    local ok, err = dicts.approval:safe_add(tag, cfg.access_per_approval, cfg.expire)
-    if not ok then return failed("approval", err) end
-    local d = dicts.pending
+function M:approve(cfg, key, rid, tag)
+    key = self.prefix .. key
+    rid = self.prefix .. rid
+    local ok, err = self.dicts.approval:safe_add(self.prefix .. tag, cfg.access_per_approval, cfg.expire)
+    if not ok then return self:failed("approval", err) end
+    local d = self.dicts.pending
     local generation = d:get(key)
     if not generation then return true end
     local original = d:get("alias:" .. rid) or rid
@@ -1280,18 +1276,19 @@ end
 -- Counters
 --------------------------------------------------------------------------
 
-function M.bump(name, by)
-    local d = dicts.stats
+function M:bump(name, by)
+    local d = self.dicts.stats
     if not d then return end
-    d:incr("c:" .. name, by or 1, 0, STATS_TTL)
+    d:incr(self.prefix .. "c:" .. name, by or 1, 0, STATS_TTL)
 end
 
-function M.counters()
-    local d = dicts.stats
+function M:counters()
+    local d = self.dicts.stats
     if not d then return {} end
     local out = {}
+    local prefix = self.prefix .. "c:"
     for _, k in ipairs(d:get_keys(256)) do
-        if k:sub(1, 2) == "c:" then out[k:sub(3)] = d:get(k) end
+        if k:sub(1, #prefix) == prefix then out[k:sub(#prefix + 1)] = d:get(k) end
     end
     return out
 end
@@ -1305,17 +1302,17 @@ end
 -- within ten seconds instead of whenever an operator happens to notice.
 local ADAPT_BUCKET = 10
 
-function M.record_issue()
-    local d = dicts.stats
+function M:record_issue()
+    local d = self.dicts.stats
     if not d then return end
-    d:incr("a:" .. math.floor(ngx.now() / ADAPT_BUCKET), 1, 0, ADAPT_BUCKET * 3)
+    d:incr(self.prefix .. "a:" .. math.floor(ngx.now() / ADAPT_BUCKET), 1, 0, ADAPT_BUCKET * 3)
 end
 
-function M.adaptive_bits(threshold)
-    local d = dicts.stats
+function M:adaptive_bits(threshold)
+    local d = self.dicts.stats
     if not d then return 0 end
 
-    local prev = d:get("a:" .. (math.floor(ngx.now() / ADAPT_BUCKET) - 1))
+    local prev = d:get(self.prefix .. "a:" .. (math.floor(ngx.now() / ADAPT_BUCKET) - 1))
     if not prev then return 0 end
 
     local rate = prev / ADAPT_BUCKET
@@ -1334,9 +1331,9 @@ end
 
 -- Capacity headroom, reported so that a zone filling up is visible before it
 -- starts evicting.
-function M.health()
+function M:health()
     local out = {}
-    for key, d in pairs(dicts) do
+    for key, d in pairs(self.dicts) do
         if d then
             -- Indexed, not called: `d:capacity` is a call with no arguments.
             -- Both methods postdate OpenResty 1.11, so the guard is only for
@@ -1588,7 +1585,7 @@ end
 -- something worth depending on.
 function M.read(cfg, headers, forwarded_ok)
     local secure = is_secure(cfg, headers, forwarded_ok)
-    return M.from_header(headers, M.cookie_name(secure)), secure
+    return M.from_header(headers, M.cookie_name(secure) .. (cfg.cookie_suffix or "")), secure
 end
 
 function M.from_header(headers, name)
@@ -1604,7 +1601,7 @@ end
 
 function M.set_cookie(cfg, token, secure)
     local parts = {
-        M.cookie_name(secure), "=", token,
+        M.cookie_name(secure), cfg.cookie_suffix or "", "=", token,
         "; Path=/; Max-Age=", token == "" and 0 or cfg.expire,
         "; HttpOnly; SameSite=Lax",
     }
@@ -1726,7 +1723,6 @@ end
      ====================================================== ]]
 preload["pow.policy"] = function(...)
 -- Cerberus v0.6 difficulty resolution in the Lua solver's native bit units.
-local store = require "pow.store"
 local session = require "pow.session"
 local M = {}
 
@@ -1756,8 +1752,8 @@ end
 function M.access(cfg, token, bind, required)
     local tag, bits = session.approval(cfg, token, bind)
     if not tag then return false end
-    if bits >= required then return store.spend(tag) end
-    if store.has_approval(tag) then
+    if bits >= required then return cfg.store:spend(tag) end
+    if cfg.store:has_approval(tag) then
         return false, "step:" .. tag .. ":" .. required
     end
     return false
@@ -1858,6 +1854,9 @@ local MID_BITS = [[">
 local MID_WINDOW = [[">
 <meta name="pow-window" content="]]
 
+local MID_VERIFY = [[">
+<meta name="pow-verify" content="]]
+
 local TAIL = [[">
 </head><body>
 <main class="box">
@@ -1869,7 +1868,7 @@ local TAIL = [[">
 <p class="dim" id="stat"></p>
 <noscript><p class="err">JavaScript is required to continue.</p></noscript>
 </main>
-<script type="module" src="]] .. PREFIX .. [[pow.js"></script>
+<script type="module" src="]] .. PREFIX .. [[pow.js?v=2"></script>
 <script nomodule src="]] .. PREFIX .. [[legacy.js"></script>
 </body></html>
 ]]
@@ -1897,7 +1896,7 @@ M.security_headers = security_headers
 -- future format change cannot quietly become an injection point.
 local SAFE = "^[A-Za-z0-9_%-%.]+$"
 
-function M.challenge_page(challenge, bits, window)
+function M.challenge_page(challenge, bits, window, verify_url)
     if not challenge:match(SAFE) then
         ngx.log(ngx.ERR, "[PoW] refusing to render unsafe challenge string")
         return M.plain(500, "Internal error")
@@ -1911,7 +1910,7 @@ function M.challenge_page(challenge, bits, window)
     -- a script does not have to scrape the markup for it.
     ngx.header["X-PoW-Challenge"] = challenge
     ngx.header["X-PoW-Bits"]      = tostring(bits)
-    ngx.print(HEAD, challenge, MID_BITS, bits, MID_WINDOW, window, TAIL)
+    ngx.print(HEAD, challenge, MID_BITS, bits, MID_WINDOW, window, MID_VERIFY, verify_url, TAIL)
     return ngx.exit(503)
 end
 
@@ -1920,7 +1919,7 @@ end
 -- Non-HTML clients get a machine-readable answer instead of a page they
 -- cannot run. An XHR receiving 11 KB of markup where it expected JSON has no
 -- path forward at all; this one does.
-function M.challenge_json(challenge, bits, window)
+function M.challenge_json(challenge, bits, window, verify_url)
     security_headers()
     ngx.status = 503
     ngx.header["Content-Type"] = "application/json"
@@ -1934,7 +1933,7 @@ function M.challenge_json(challenge, bits, window)
         challenge  = challenge,
         bits       = bits,
         expires_in = window,
-        verify_url = PREFIX .. "verify",
+        verify_url = verify_url,
         hash       = "sha256(rid .. nonce)",
         nonce      = "8 lowercase hex characters",
     }))
@@ -2006,7 +2005,7 @@ preload["pow.init"] = function(...)
 --   verify() -- content_by_lua_block on /__pow/verify
 --   status() -- optional content_by_lua_block for metrics
 
-local json     = require "pow.json"
+local json      = require "pow.json"
 local config    = require "pow.config"
 local store     = require "pow.store"
 local identity  = require "pow.identity"
@@ -2043,17 +2042,11 @@ local BYPASS = {
 
 --------------------------------------------------------------------------
 
-function M.init(opts)
-    -- Idempotent so that both installation styles are safe: the single-file
-    -- build dispatches init() when its chunk runs in the init phase, and an
-    -- operator calling init() explicitly must not get a second load and a
-    -- duplicate startup line. A reload re-forks into a fresh Lua VM, so this
-    -- never holds a stale configuration.
-    if M._cfg and not opts then return M._cfg end
+local profiles
 
-    local cfg = config.load(opts)
-
-    local missing = store.init(cfg)
+local function init_profile(cfg)
+    local missing
+    cfg.store, missing = store.new(cfg)
     if #missing > 0 then
         local examples = {}
         for _, name in ipairs(missing) do
@@ -2065,16 +2058,27 @@ function M.init(opts)
               table.concat(examples, "\n"), 0)
     end
 
-    ngx.log(ngx.NOTICE, "[PoW] ready: policy=", cfg.policy, " bits=", cfg.difficulty_bits,
+    ngx.log(ngx.NOTICE, "[PoW] ready: profile=", cfg.name,
+        " policy=", cfg.policy, " bits=", cfg.difficulty_bits,
         " expire=", cfg.expire, " proxy_mode=", cfg.proxy_mode,
         " bind_mode=", cfg.policy == "cerberus" and "fingerprint" or cfg.bind_mode,
         " fail_mode=", cfg.fail_mode,
         " trusted_proxies=", #cfg.trusted,
         " adaptive=", tostring(cfg.policy == "session" and cfg.adaptive),
         " assets=", ASSETS and "embedded" or "on-disk")
+end
 
-    M._cfg = cfg
-    return cfg
+function M.init(opts)
+    local compiled = config.profiles(opts)
+    for _, cfg in pairs(compiled) do init_profile(cfg) end
+    profiles = compiled
+    return profiles.default
+end
+
+local function profile(name)
+    if not profiles then error("[PoW] call init() in init_by_lua_block") end
+    if name == nil then name = "default" end
+    return profiles[name]
 end
 
 function M.bypassed(cfg, uri)
@@ -2093,7 +2097,7 @@ local function difficulty_for(cfg, headers)
     local extra, signals = detect.suspicion(headers)
     local adaptive = 0
     if cfg.adaptive then
-        adaptive = store.adaptive_bits(cfg.adaptive_threshold)
+        adaptive = cfg.store:adaptive_bits(cfg.adaptive_threshold)
     end
     local bits = cfg.difficulty_bits + extra + adaptive
     if bits > 28 then bits = 28 end
@@ -2102,7 +2106,7 @@ local function difficulty_for(cfg, headers)
 end
 
 local function blocked(cfg)
-    store.bump("blocked")
+    cfg.store:bump("blocked")
     if cfg.drop then return ngx.exit(444) end
     ngx.header[cfg.header_name] = "BLOCKED"
     return render.json(403, { error = "ip_blocked" })
@@ -2121,7 +2125,7 @@ local function issue_and_respond(cfg, id, headers, http_ok, required, step)
     end
 
     if required then
-        local ok = store.pending(cfg, id.block_key, rid, window + 1, step)
+        local ok = cfg.store:pending(cfg, id.block_key, rid, window + 1, step)
         if ok == nil then return render.json(503, { error = "unavailable" }) end
         if not ok then
             log.notice("BLOCKED", { ip = id.ip, limit = cfg.max_pending })
@@ -2130,8 +2134,8 @@ local function issue_and_respond(cfg, id, headers, http_ok, required, step)
         ngx.header[cfg.header_name] = "CHALLENGE"
     end
 
-    store.record_issue()
-    store.bump("issued")
+    cfg.store:record_issue()
+    cfg.store:bump("issued")
     log.info("ISSUED", {
         ip       = id.ip,
         bits     = bits,
@@ -2144,15 +2148,20 @@ local function issue_and_respond(cfg, id, headers, http_ok, required, step)
     })
 
     if http_ok and render.wants_html(headers) then
-        return render.challenge_page(str, bits, window)
+        return render.challenge_page(str, bits, window, cfg.verify_url)
     end
-    return render.challenge_json(str, bits, window)
+    return render.challenge_json(str, bits, window, cfg.verify_url)
 end
 
 --------------------------------------------------------------------------
 
 function M.guard(route)
-    local cfg = config.get()
+    local name = ngx.var.pow_profile
+    local cfg = profile(name)
+    if not cfg then
+        log.err("UNKNOWN_PROFILE", { reason = name })
+        return render.plain(500, "Unknown challenge profile")
+    end
 
     local uri = ngx.var.uri or "/"
     if M.bypassed(cfg, uri) then return end
@@ -2164,7 +2173,7 @@ function M.guard(route)
     local token, secure = session.read(cfg, headers, id.forwarded)
     if cfg.policy == "cerberus" then
         ngx.header[cfg.header_name] = "FAIL"
-        if store.blocked(id.block_key) then return blocked(cfg) end
+        if cfg.store:blocked(id.block_key) then return blocked(cfg) end
         route = route or {}
         if route.block_only then
             ngx.header[cfg.header_name] = "DISABLED"
@@ -2174,7 +2183,7 @@ function M.guard(route)
         local passed
         passed, step = policy.access(cfg, token, id.bind, required)
         if passed then
-            store.bump("passed")
+            cfg.store:bump("passed")
             ngx.header[cfg.header_name] = "PASS"
             return
         end
@@ -2182,13 +2191,13 @@ function M.guard(route)
             ngx.header["Set-Cookie"] = session.set_cookie(cfg, "", secure)
         end
     elseif token and session.verify(cfg, token, id.bind) then
-        store.bump("passed")
+        cfg.store:bump("passed")
         return
     end
 
-    local allowed, count = store.rate_check("i", id.rate_key, cfg.rate_limit)
+    local allowed, count = cfg.store:rate_check("i", id.rate_key, cfg.rate_limit)
     if not allowed then
-        store.bump("rate_limited")
+        cfg.store:bump("rate_limited")
         log.notice("RATE_LIMITED", {
             ip = id.ip, count = string.format("%.1f", count),
             limit = cfg.rate_limit, uri = uri,
@@ -2229,13 +2238,16 @@ local function read_json_body()
 end
 
 function M.verify()
-    local cfg = config.get()
+    -- This request has its own location. The query selects a candidate
+    -- profile and its rate budget. The signature authenticates that choice.
+    local cfg = profile(ngx.var.arg_profile)
+    if not cfg then return render.json(400, { error = "unknown_profile" }) end
 
     local headers = ngx.req.get_headers()
     local id = identity.resolve(cfg, headers)
     if cfg.policy == "cerberus" then
         ngx.header[cfg.header_name] = "FAIL"
-        if store.blocked(id.block_key) then return blocked(cfg) end
+        if cfg.store:blocked(id.block_key) then return blocked(cfg) end
     end
     if ngx.req.get_method() ~= "POST" then
         return render.json(405, { error = "method_not_allowed" })
@@ -2244,9 +2256,9 @@ function M.verify()
     -- Checked first: everything below this line costs more than a counter
     -- increment, and the budget is separate from the issue budget so a client
     -- retrying a solution cannot lock itself out of being challenged.
-    local allowed, count = store.rate_check("v", id.rate_key, cfg.verify_limit)
+    local allowed, count = cfg.store:rate_check("v", id.rate_key, cfg.verify_limit)
     if not allowed then
-        store.bump("rate_limited")
+        cfg.store:bump("rate_limited")
         log.notice("RATE_LIMITED", {
             ip = id.ip, count = string.format("%.1f", count),
             limit = cfg.verify_limit, uri = "verify",
@@ -2261,7 +2273,7 @@ function M.verify()
 
     local info, reason = challenge.verify(cfg, body.challenge, id.bind)
     if not info then
-        store.bump("invalid_challenge")
+        cfg.store:bump("invalid_challenge")
         log.notice("INVALID_CHALLENGE", { ip = id.ip, reason = reason })
         -- `expired` and `bad_signature` are both recoverable by fetching a
         -- fresh challenge; the client is told so rather than left looping.
@@ -2283,20 +2295,20 @@ function M.verify()
     -- with verification in between lets concurrent duplicates both through.
     -- Cover the inclusive final second and any accepted clock skew.
     local lifetime = info.ts + challenge.window(info.bits) - ngx.time() + 1
-    local claimed = store.claim(info.rid, math.max(1, lifetime))
+    local claimed = cfg.store:claim(info.rid, math.max(1, lifetime))
     if claimed == nil then
         return render.json(503, { error = "unavailable" })
     end
     if not claimed then
-        store.bump("replay")
+        cfg.store:bump("replay")
         log.notice("REPLAY", { ip = id.ip, rid = info.rid })
         return render.json(403, { error = "replay", retry = true })
     end
 
     if not challenge.check_solution(info.rid, body.nonce, info.bits) then
         -- Cerberus burns a signed attempt even when the answer is wrong.
-        if cfg.policy == "session" then store.release(info.rid) end
-        store.bump("wrong_solution")
+        if cfg.policy == "session" then cfg.store:release(info.rid) end
+        cfg.store:bump("wrong_solution")
         log.notice("WRONG_SOLUTION", {
             ip = id.ip, rid = info.rid, nonce = body.nonce, bits = info.bits,
         })
@@ -2308,7 +2320,7 @@ function M.verify()
     if cfg.policy == "cerberus" then
         local tag
         token, tag = session.approve(cfg, id.bind, info)
-        if not store.approve(cfg, id.block_key, info.rid, tag) then
+        if not cfg.store:approve(cfg, id.block_key, info.rid, tag) then
             return render.json(503, { error = "unavailable" })
         end
         ngx.header[cfg.header_name] = "PASS"
@@ -2318,7 +2330,7 @@ function M.verify()
     ngx.header["Set-Cookie"] = session.set_cookie(cfg, token, secure)
     ngx.header["Cache-Control"] = "no-store"
 
-    store.bump("verified")
+    cfg.store:bump("verified")
     log.info("VERIFIED", {
         ip   = id.ip,
         bits = info.bits,
@@ -2377,8 +2389,10 @@ end
 
 -- Optional. Restrict it by address in nginx; it reports internal state.
 function M.status()
-    local counters = store.counters()
-    local health   = store.health()
+    local cfg = profile(ngx.var.arg_profile)
+    if not cfg then return render.json(400, { error = "unknown_profile" }) end
+    local counters = cfg.store:counters()
+    local health   = cfg.store:health()
     return render.json(200, { counters = counters, zones = health })
 end
 
@@ -2410,7 +2424,7 @@ const BITS      = parseInt(meta('pow-bits'), 10);
 const WINDOW    = parseInt(meta('pow-window'), 10);
 const RID       = CHALLENGE ? CHALLENGE.split('.')[3] : null;
 
-const VERIFY_URL  = '/__pow/verify';
+const VERIFY_URL  = meta('pow-verify') || '/__pow/verify';
 const WORKER_URL  = '/__pow/pow-worker.js';
 const CORE_URL    = '/__pow/pow-core.js';
 const MAX_WORKERS = 8;
@@ -3048,14 +3062,10 @@ end  -- preload registration
 
 local pow = require("pow.init")
 
--- Dispatch on the phase this chunk is running in. init() is idempotent, so
--- combining the file-directive style with an explicit call is harmless.
+-- In the init phase the caller passes its settings to the returned module.
 local phase = ngx.get_phase()
 
-if phase == "init" then
-    pow.init()
-
-elseif phase == "access" then
+if phase == "access" then
     pow.guard()
 
 elseif phase == "content" then
@@ -3076,7 +3086,7 @@ elseif phase == "content" then
         --         content_by_lua_block { require("pow.init").status() }
         --     }
         --
-        -- require("pow.init") needs no lua_package_path: init_by_lua_file has
+        -- require("pow.init") needs no lua_package_path: init_by_lua_block has
         -- already populated package.preload.
         pow.asset()
     else

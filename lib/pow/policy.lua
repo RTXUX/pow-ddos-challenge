@@ -1,5 +1,4 @@
 -- Cerberus v0.6 difficulty resolution in the Lua solver's native bit units.
-local store = require "pow.store"
 local session = require "pow.session"
 local M = {}
 
@@ -29,8 +28,8 @@ end
 function M.access(cfg, token, bind, required)
     local tag, bits = session.approval(cfg, token, bind)
     if not tag then return false end
-    if bits >= required then return store.spend(tag) end
-    if store.has_approval(tag) then
+    if bits >= required then return cfg.store:spend(tag) end
+    if cfg.store:has_approval(tag) then
         return false, "step:" .. tag .. ":" .. required
     end
     return false

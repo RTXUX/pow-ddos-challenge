@@ -17,7 +17,7 @@ const BITS      = parseInt(meta('pow-bits'), 10);
 const WINDOW    = parseInt(meta('pow-window'), 10);
 const RID       = CHALLENGE ? CHALLENGE.split('.')[3] : null;
 
-const VERIFY_URL  = '/__pow/verify';
+const VERIFY_URL  = meta('pow-verify') || '/__pow/verify';
 const WORKER_URL  = '/__pow/pow-worker.js';
 const CORE_URL    = '/__pow/pow-core.js';
 const MAX_WORKERS = 8;

@@ -3,10 +3,10 @@
 -- Two distinct notions come out of here and they must not be conflated:
 --
 --   bind     -- what a session and a challenge are cryptographically tied to.
---               Follows POW_BIND_MODE and may be empty.
+--               Follows bind_mode and may be empty.
 --   rate_key -- what rate limiting counts against. Always derived from the
 --               network prefix, regardless of bind mode, because
---               POW_BIND_MODE=none must not collapse every client in the world
+--               bind_mode=none must not collapse every client in the world
 --               into one shared counter.
 
 local ipaddr = require "pow.ipaddr"
@@ -55,14 +55,14 @@ local function resolve_ip(cfg, headers)
     if cfg.proxy_mode == "direct" then
         if headers["x-forwarded-for"] or headers["cf-connecting-ip"] then
             warn_throttled("direct_fwd",
-                "forwarded headers present but POW_PROXY_MODE=direct, ignoring")
+                "forwarded headers present but proxy_mode=direct, ignoring")
         end
         return peer, false
     end
 
     if not ipaddr.match_any(peer, cfg.trusted) then
         warn_throttled("untrusted_peer",
-            "forwarded headers from peer outside POW_TRUSTED_PROXIES (" ..
+            "forwarded headers from peer outside trusted_proxies (" ..
             peer .. "), ignoring")
         return peer, false
     end

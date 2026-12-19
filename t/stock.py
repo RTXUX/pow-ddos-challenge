@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import subprocess
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -30,14 +31,32 @@ def solution(challenge):
 
 class Stock(unittest.TestCase):
     @contextmanager
-    def server(self, bundle, **env):
-        options = ["-e", "POW_SECRET=only-a-test-secret-at-least-32-bytes",
-                   "-e", "POW_DIFFICULTY_BITS=8", "-e", f"POW_TEST_BUNDLE={int(bundle)}"]
-        for key, value in env.items():
-            options.extend(["-e", f"POW_{key}={value}"])
-        cid = container("run", "-d", "-v", f"{ROOT}:/w:ro", "-p", "127.0.0.1::8080",
-                        *options, "--entrypoint", "nginx", IMAGE,
-                        "-g", "daemon off;", "-c", "/w/t/nginx-stock.conf")
+    def server(self, bundle, **settings):
+        options = {"difficulty_bits": 8, **settings}
+        loader = 'dofile("/w/pow_ddos_challenge.lua")' if bundle else 'require("pow.init")'
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "pow.key"
+            key.write_bytes(os.urandom(32))
+            script = Path(tmp) / "test-options.lua"
+            fields = [f"{k} = {json.dumps(v)}" for k, v in options.items()]
+            script.write_text(f"""return {loader}, {{
+                secret_file = "/tmp/pow.key", {", ".join(fields)},
+                profiles = {{
+                    api = {{policy = "cerberus", difficulty_bits = 9, access_per_approval = 1,
+                           max_pending = 1, rate_limit = 20}},
+                    other = {{policy = "cerberus", difficulty_bits = 10, access_per_approval = 3,
+                             max_pending = 2, rate_limit = 20}},
+                }},
+            }}""")
+            cid = container("run", "-d", "-v", f"{ROOT}:/w:ro", "-p", "127.0.0.1::8080",
+                            "-v", f"{key}:/tmp/pow.key:ro", "-v", f"{script}:/tmp/test-options.lua:ro",
+                            "--entrypoint", "nginx", IMAGE, "-g", "daemon off;",
+                            "-c", "/w/t/nginx-stock.conf")
+            with self.running(cid):
+                yield
+
+    @contextmanager
+    def running(self, cid):
         try:
             self.port = int(container("port", cid, "8080/tcp").split(":")[-1])
             for _ in range(50):
@@ -89,7 +108,6 @@ class Stock(unittest.TestCase):
                 _, _, body = self.request(verify, 403, post)
                 self.assertEqual(json.loads(body)["error"], "replay")
 
-
     def challenge(self, path="/", cookie=None, extra=None):
         _, headers, data = self.request(path, 503, cookie=cookie, extra=extra)
         self.assertEqual(headers["X-Cerberus-Status"], "CHALLENGE")
@@ -101,10 +119,49 @@ class Stock(unittest.TestCase):
         self.assertIn("=s2.", headers["Set-Cookie"])
         return headers["Set-Cookie"].split(";")[0]
 
+    def test_profiles(self):
+        for bundle in (False, True):
+            with self.subTest(bundle=bundle), self.server(bundle, rate_limit=1):
+                _, _, data = self.request("/", 503)
+                self.request("/", 429)
+                self.request("/bad/", 500)
+                self.request("/__pow/verify?profile=unknown", 400, "{}")
+                self.request("/__pow/verify", 204, solution(json.loads(data)["challenge"]))
+
+                def issue(path):
+                    _, _, data = self.request(path, 503)
+                    return json.loads(data)
+
+                api = issue("/api/a")
+                other = issue("/other/")
+                self.assertEqual(api["bits"], 9)
+                self.assertEqual(other["bits"], 10)
+                self.assertEqual(api["verify_url"], "/__pow/verify?profile=api")
+                post = solution(api["challenge"])
+                self.request(other["verify_url"], 403, post)
+                self.request("/__pow/verify", 403, post)
+                _, headers, _ = self.request(api["verify_url"], 204, post)
+                cookie = headers["Set-Cookie"].split(";")[0]
+                self.assertTrue(cookie.startswith("pow_session-api=s2."))
+                _, headers, _ = self.request(other["verify_url"], 204, solution(other["challenge"]))
+                second = headers["Set-Cookie"].split(";")[0]
+                both = cookie + "; " + second
+                self.request("/api/b", 200, cookie=both)
+                self.request("/api/a", 503, cookie=both)
+                self.request("/api/b", 403)
+                self.request("/other/", 503, cookie=cookie.replace("-api=", "-other="))
+                self.request("/other/", 200, cookie=both)
+                _, _, html = self.request("/other/", 503, extra={"Accept": "text/html"})
+                self.assertIn(b'name="pow-verify" content="/__pow/verify?profile=other"', html)
+                _, _, data = self.request("/__pow/status?profile=api", 200)
+                self.assertEqual(json.loads(data)["counters"]["blocked"], 1)
+                _, _, data = self.request("/__pow/status?profile=other", 200)
+                self.assertNotIn("blocked", json.loads(data)["counters"])
+
     def test_budget_and_binding(self):
         for bundle in (False, True):
             with self.subTest(bundle=bundle), self.server(
-                bundle, POLICY="cerberus", RATE_LIMIT=200, ACCESS_PER_APPROVAL=3
+                bundle, policy="cerberus", rate_limit=200, access_per_approval=3
             ):
                 challenge = self.challenge()
                 bad = {"Accept-Language": "fr"}
@@ -127,8 +184,8 @@ class Stock(unittest.TestCase):
     def test_step_up(self):
         for bundle in (False, True):
             with self.subTest(bundle=bundle), self.server(
-                bundle, POLICY="cerberus", MAX_PENDING=1, MAX_DIFFICULTY_BITS=12,
-                ACCESS_PER_APPROVAL=2, RATE_LIMIT=100
+                bundle, policy="cerberus", max_pending=1, max_difficulty_bits=12,
+                access_per_approval=2, rate_limit=100
             ):
                 low = self.approve(self.challenge())
                 for risk in ("9", "10.5", "invalid", "10"):
@@ -146,8 +203,8 @@ class Stock(unittest.TestCase):
 
     def test_block(self):
         # Only this loopback-published test instance trusts the Docker bridge.
-        with self.server(False, POLICY="cerberus", MAX_PENDING=1, V4_PREFIX=25,
-                         BLOCK_TTL=1, PROXY_MODE="proxy", TRUSTED_PROXIES="0.0.0.0/0"):
+        with self.server(False, policy="cerberus", max_pending=1, v4_prefix=25,
+                         block_ttl=1, proxy_mode="proxy", trusted_proxies="0.0.0.0/0"):
             def ip(addr):
                 return {"X-Forwarded-For": addr}
 
@@ -170,7 +227,7 @@ class Stock(unittest.TestCase):
             self.request("/", 200, cookie=cookie, extra=a)
 
     def test_late_solution(self):
-        with self.server(False, POLICY="cerberus", MAX_PENDING=1, BLOCK_TTL=1):
+        with self.server(False, policy="cerberus", max_pending=1, block_ttl=1):
             old = self.challenge()
             self.request("/", 403)
             time.sleep(1.2)
@@ -181,7 +238,7 @@ class Stock(unittest.TestCase):
             self.request("/", 403)
 
     def test_expiry_and_failed_attempts(self):
-        with self.server(True, POLICY="cerberus", MAX_PENDING=1, PENDING_TTL=1, APPROVAL_TTL=1):
+        with self.server(True, policy="cerberus", max_pending=1, pending_ttl=1, approval_ttl=1):
             cookie = self.approve(self.challenge())
             ch = self.challenge()
             post = solution(ch)
@@ -199,8 +256,8 @@ class Stock(unittest.TestCase):
             self.request("/", 403)
 
     def test_drop(self):
-        with self.server(True, POLICY="cerberus", MAX_PENDING=1, DROP="on",
-                         HEADER_NAME="X-PoW-Status"):
+        with self.server(True, policy="cerberus", max_pending=1, drop="on",
+                         header_name="X-PoW-Status"):
             _, headers, _ = self.request("/", 503)
             self.assertEqual(headers["X-PoW-Status"], "CHALLENGE")
             with self.assertRaises(http.client.RemoteDisconnected):

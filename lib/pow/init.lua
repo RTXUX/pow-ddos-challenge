@@ -5,7 +5,7 @@
 --   verify() -- content_by_lua_block on /__pow/verify
 --   status() -- optional content_by_lua_block for metrics
 
-local json     = require "pow.json"
+local json      = require "pow.json"
 local config    = require "pow.config"
 local store     = require "pow.store"
 local identity  = require "pow.identity"
@@ -42,17 +42,11 @@ local BYPASS = {
 
 --------------------------------------------------------------------------
 
-function M.init(opts)
-    -- Idempotent so that both installation styles are safe: the single-file
-    -- build dispatches init() when its chunk runs in the init phase, and an
-    -- operator calling init() explicitly must not get a second load and a
-    -- duplicate startup line. A reload re-forks into a fresh Lua VM, so this
-    -- never holds a stale configuration.
-    if M._cfg and not opts then return M._cfg end
+local profiles
 
-    local cfg = config.load(opts)
-
-    local missing = store.init(cfg)
+local function init_profile(cfg)
+    local missing
+    cfg.store, missing = store.new(cfg)
     if #missing > 0 then
         local examples = {}
         for _, name in ipairs(missing) do
@@ -64,16 +58,27 @@ function M.init(opts)
               table.concat(examples, "\n"), 0)
     end
 
-    ngx.log(ngx.NOTICE, "[PoW] ready: policy=", cfg.policy, " bits=", cfg.difficulty_bits,
+    ngx.log(ngx.NOTICE, "[PoW] ready: profile=", cfg.name,
+        " policy=", cfg.policy, " bits=", cfg.difficulty_bits,
         " expire=", cfg.expire, " proxy_mode=", cfg.proxy_mode,
         " bind_mode=", cfg.policy == "cerberus" and "fingerprint" or cfg.bind_mode,
         " fail_mode=", cfg.fail_mode,
         " trusted_proxies=", #cfg.trusted,
         " adaptive=", tostring(cfg.policy == "session" and cfg.adaptive),
         " assets=", ASSETS and "embedded" or "on-disk")
+end
 
-    M._cfg = cfg
-    return cfg
+function M.init(opts)
+    local compiled = config.profiles(opts)
+    for _, cfg in pairs(compiled) do init_profile(cfg) end
+    profiles = compiled
+    return profiles.default
+end
+
+local function profile(name)
+    if not profiles then error("[PoW] call init() in init_by_lua_block") end
+    if name == nil then name = "default" end
+    return profiles[name]
 end
 
 function M.bypassed(cfg, uri)
@@ -92,7 +97,7 @@ local function difficulty_for(cfg, headers)
     local extra, signals = detect.suspicion(headers)
     local adaptive = 0
     if cfg.adaptive then
-        adaptive = store.adaptive_bits(cfg.adaptive_threshold)
+        adaptive = cfg.store:adaptive_bits(cfg.adaptive_threshold)
     end
     local bits = cfg.difficulty_bits + extra + adaptive
     if bits > 28 then bits = 28 end
@@ -101,7 +106,7 @@ local function difficulty_for(cfg, headers)
 end
 
 local function blocked(cfg)
-    store.bump("blocked")
+    cfg.store:bump("blocked")
     if cfg.drop then return ngx.exit(444) end
     ngx.header[cfg.header_name] = "BLOCKED"
     return render.json(403, { error = "ip_blocked" })
@@ -120,7 +125,7 @@ local function issue_and_respond(cfg, id, headers, http_ok, required, step)
     end
 
     if required then
-        local ok = store.pending(cfg, id.block_key, rid, window + 1, step)
+        local ok = cfg.store:pending(cfg, id.block_key, rid, window + 1, step)
         if ok == nil then return render.json(503, { error = "unavailable" }) end
         if not ok then
             log.notice("BLOCKED", { ip = id.ip, limit = cfg.max_pending })
@@ -129,8 +134,8 @@ local function issue_and_respond(cfg, id, headers, http_ok, required, step)
         ngx.header[cfg.header_name] = "CHALLENGE"
     end
 
-    store.record_issue()
-    store.bump("issued")
+    cfg.store:record_issue()
+    cfg.store:bump("issued")
     log.info("ISSUED", {
         ip       = id.ip,
         bits     = bits,
@@ -143,15 +148,20 @@ local function issue_and_respond(cfg, id, headers, http_ok, required, step)
     })
 
     if http_ok and render.wants_html(headers) then
-        return render.challenge_page(str, bits, window)
+        return render.challenge_page(str, bits, window, cfg.verify_url)
     end
-    return render.challenge_json(str, bits, window)
+    return render.challenge_json(str, bits, window, cfg.verify_url)
 end
 
 --------------------------------------------------------------------------
 
 function M.guard(route)
-    local cfg = config.get()
+    local name = ngx.var.pow_profile
+    local cfg = profile(name)
+    if not cfg then
+        log.err("UNKNOWN_PROFILE", { reason = name })
+        return render.plain(500, "Unknown challenge profile")
+    end
 
     local uri = ngx.var.uri or "/"
     if M.bypassed(cfg, uri) then return end
@@ -163,7 +173,7 @@ function M.guard(route)
     local token, secure = session.read(cfg, headers, id.forwarded)
     if cfg.policy == "cerberus" then
         ngx.header[cfg.header_name] = "FAIL"
-        if store.blocked(id.block_key) then return blocked(cfg) end
+        if cfg.store:blocked(id.block_key) then return blocked(cfg) end
         route = route or {}
         if route.block_only then
             ngx.header[cfg.header_name] = "DISABLED"
@@ -173,7 +183,7 @@ function M.guard(route)
         local passed
         passed, step = policy.access(cfg, token, id.bind, required)
         if passed then
-            store.bump("passed")
+            cfg.store:bump("passed")
             ngx.header[cfg.header_name] = "PASS"
             return
         end
@@ -181,13 +191,13 @@ function M.guard(route)
             ngx.header["Set-Cookie"] = session.set_cookie(cfg, "", secure)
         end
     elseif token and session.verify(cfg, token, id.bind) then
-        store.bump("passed")
+        cfg.store:bump("passed")
         return
     end
 
-    local allowed, count = store.rate_check("i", id.rate_key, cfg.rate_limit)
+    local allowed, count = cfg.store:rate_check("i", id.rate_key, cfg.rate_limit)
     if not allowed then
-        store.bump("rate_limited")
+        cfg.store:bump("rate_limited")
         log.notice("RATE_LIMITED", {
             ip = id.ip, count = string.format("%.1f", count),
             limit = cfg.rate_limit, uri = uri,
@@ -228,13 +238,16 @@ local function read_json_body()
 end
 
 function M.verify()
-    local cfg = config.get()
+    -- This request has its own location. The query selects a candidate
+    -- profile and its rate budget. The signature authenticates that choice.
+    local cfg = profile(ngx.var.arg_profile)
+    if not cfg then return render.json(400, { error = "unknown_profile" }) end
 
     local headers = ngx.req.get_headers()
     local id = identity.resolve(cfg, headers)
     if cfg.policy == "cerberus" then
         ngx.header[cfg.header_name] = "FAIL"
-        if store.blocked(id.block_key) then return blocked(cfg) end
+        if cfg.store:blocked(id.block_key) then return blocked(cfg) end
     end
     if ngx.req.get_method() ~= "POST" then
         return render.json(405, { error = "method_not_allowed" })
@@ -243,9 +256,9 @@ function M.verify()
     -- Checked first: everything below this line costs more than a counter
     -- increment, and the budget is separate from the issue budget so a client
     -- retrying a solution cannot lock itself out of being challenged.
-    local allowed, count = store.rate_check("v", id.rate_key, cfg.verify_limit)
+    local allowed, count = cfg.store:rate_check("v", id.rate_key, cfg.verify_limit)
     if not allowed then
-        store.bump("rate_limited")
+        cfg.store:bump("rate_limited")
         log.notice("RATE_LIMITED", {
             ip = id.ip, count = string.format("%.1f", count),
             limit = cfg.verify_limit, uri = "verify",
@@ -260,7 +273,7 @@ function M.verify()
 
     local info, reason = challenge.verify(cfg, body.challenge, id.bind)
     if not info then
-        store.bump("invalid_challenge")
+        cfg.store:bump("invalid_challenge")
         log.notice("INVALID_CHALLENGE", { ip = id.ip, reason = reason })
         -- `expired` and `bad_signature` are both recoverable by fetching a
         -- fresh challenge; the client is told so rather than left looping.
@@ -282,20 +295,20 @@ function M.verify()
     -- with verification in between lets concurrent duplicates both through.
     -- Cover the inclusive final second and any accepted clock skew.
     local lifetime = info.ts + challenge.window(info.bits) - ngx.time() + 1
-    local claimed = store.claim(info.rid, math.max(1, lifetime))
+    local claimed = cfg.store:claim(info.rid, math.max(1, lifetime))
     if claimed == nil then
         return render.json(503, { error = "unavailable" })
     end
     if not claimed then
-        store.bump("replay")
+        cfg.store:bump("replay")
         log.notice("REPLAY", { ip = id.ip, rid = info.rid })
         return render.json(403, { error = "replay", retry = true })
     end
 
     if not challenge.check_solution(info.rid, body.nonce, info.bits) then
         -- Cerberus burns a signed attempt even when the answer is wrong.
-        if cfg.policy == "session" then store.release(info.rid) end
-        store.bump("wrong_solution")
+        if cfg.policy == "session" then cfg.store:release(info.rid) end
+        cfg.store:bump("wrong_solution")
         log.notice("WRONG_SOLUTION", {
             ip = id.ip, rid = info.rid, nonce = body.nonce, bits = info.bits,
         })
@@ -307,7 +320,7 @@ function M.verify()
     if cfg.policy == "cerberus" then
         local tag
         token, tag = session.approve(cfg, id.bind, info)
-        if not store.approve(cfg, id.block_key, info.rid, tag) then
+        if not cfg.store:approve(cfg, id.block_key, info.rid, tag) then
             return render.json(503, { error = "unavailable" })
         end
         ngx.header[cfg.header_name] = "PASS"
@@ -317,7 +330,7 @@ function M.verify()
     ngx.header["Set-Cookie"] = session.set_cookie(cfg, token, secure)
     ngx.header["Cache-Control"] = "no-store"
 
-    store.bump("verified")
+    cfg.store:bump("verified")
     log.info("VERIFIED", {
         ip   = id.ip,
         bits = info.bits,
@@ -376,8 +389,10 @@ end
 
 -- Optional. Restrict it by address in nginx; it reports internal state.
 function M.status()
-    local counters = store.counters()
-    local health   = store.health()
+    local cfg = profile(ngx.var.arg_profile)
+    if not cfg then return render.json(400, { error = "unknown_profile" }) end
+    local counters = cfg.store:counters()
+    local health   = cfg.store:health()
     return render.json(200, { counters = counters, zones = health })
 end
 

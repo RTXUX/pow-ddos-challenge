@@ -1,46 +1,11 @@
 # Example OpenResty configuration.
 # For ghcr.io/u-sb/nginx:1.31.11 also load its dynamic modules here.
 # include /etc/nginx/modules-enabled/*.conf;
-#
-# Read the four notes below before adapting this; each corresponds to a way
-# the module can appear to work while providing no protection at all.
-
-# ---------------------------------------------------------------------------
-# 1. nginx does not pass the environment to worker processes. Only TZ survives
-#    by default. Exporting POW_SECRET in the shell or a systemd unit is not
-#    enough -- without these declarations os.getenv() returns nil in the
-#    workers and startup aborts.
-# ---------------------------------------------------------------------------
-env POW_SECRET;
-env POW_POLICY;             # session (default) or cerberus
-env POW_MAX_DIFFICULTY_BITS;
-env POW_ACCESS_PER_APPROVAL;
-env POW_APPROVAL_TTL;
-env POW_MAX_PENDING;
-env POW_PENDING_TTL;
-env POW_BLOCK_TTL;
-env POW_V4_PREFIX;
-env POW_V6_PREFIX;
-env POW_DROP;
-env POW_HEADER_NAME;
-env POW_DIFFICULTY_BITS;
-env POW_EXPIRE;
-env POW_RATE_LIMIT;
-env POW_VERIFY_LIMIT;
-env POW_PROXY_MODE;
-env POW_TRUSTED_PROXIES;
-env POW_XFF_DEPTH;
-env POW_BIND_MODE;
-env POW_FAIL_MODE;
-env POW_COOKIE_SECURE;
-env POW_BYPASS_PATTERN;
-env POW_ADAPTIVE;
-env POW_ADAPTIVE_THRESHOLD;
 
 worker_processes auto;
 
 # ---------------------------------------------------------------------------
-# 2. The default error_log level is `error`, which hides everything this
+# The default error_log level is `error`, which hides everything this
 #    module reports. Events are emitted at NOTICE (security-relevant) and INFO
 #    (per-request); pick the level you actually want to see.
 # ---------------------------------------------------------------------------
@@ -59,7 +24,7 @@ http {
     default_type application/octet-stream;
 
     # ---------------------------------------------------------------------
-    # 3. Separate zones. Sharing one means a burst of challenge ids evicts the
+    # Separate zones. Sharing one means a burst of challenge ids evicts the
     #    rate counters through LRU and rate limiting switches itself off --
     #    silently, because eviction is not an error.
     # ---------------------------------------------------------------------
@@ -67,15 +32,30 @@ http {
     lua_shared_dict pow_nonce 10m;   # ~150k unredeemed challenges
     lua_shared_dict pow_stats  1m;
 
-    # Required for POW_POLICY=cerberus. Omit these three in session mode.
+    # Required when any profile uses the Cerberus policy.
     lua_shared_dict pow_pending  10m;
     lua_shared_dict pow_block     2m;
     lua_shared_dict pow_approval 20m;
 
     lua_package_path "/opt/pow/lib/?.lua;/opt/pow/lib/?/init.lua;;";
 
+    # Load a private file containing at least 32 random bytes at startup.
+    # Named profiles inherit the explicit top-level options.
     init_by_lua_block {
-        require("pow").init()
+        require("pow").init {
+            secret_file = "/etc/nginx/pow.key",
+            policy = "cerberus",
+            profiles = {
+                articles = { policy = "session", expire = 1800 },
+                reports = { access_per_approval = 2, max_pending = 32 },
+            },
+        }
+    }
+
+    map $uri $pow_profile {
+        default       default;
+        ~^/articles/  articles;
+        ~^/reports/   reports;
     }
 
     gzip             on;
@@ -113,7 +93,7 @@ http {
         }
 
         # -----------------------------------------------------------------
-        # 4. Attach the guard to the locations you mean to protect. Applying
+        # Attach the guard to the locations you mean to protect. Applying
         #    it at server level catches /.well-known/acme-challenge/ (breaking
         #    certificate renewal) and your health check (taking the backend
         #    out of rotation on a 503). Those paths are on the module's bypass

@@ -31,6 +31,9 @@ local MID_BITS = [[">
 local MID_WINDOW = [[">
 <meta name="pow-window" content="]]
 
+local MID_VERIFY = [[">
+<meta name="pow-verify" content="]]
+
 local TAIL = [[">
 </head><body>
 <main class="box">
@@ -42,7 +45,7 @@ local TAIL = [[">
 <p class="dim" id="stat"></p>
 <noscript><p class="err">JavaScript is required to continue.</p></noscript>
 </main>
-<script type="module" src="]] .. PREFIX .. [[pow.js"></script>
+<script type="module" src="]] .. PREFIX .. [[pow.js?v=2"></script>
 <script nomodule src="]] .. PREFIX .. [[legacy.js"></script>
 </body></html>
 ]]
@@ -70,7 +73,7 @@ M.security_headers = security_headers
 -- future format change cannot quietly become an injection point.
 local SAFE = "^[A-Za-z0-9_%-%.]+$"
 
-function M.challenge_page(challenge, bits, window)
+function M.challenge_page(challenge, bits, window, verify_url)
     if not challenge:match(SAFE) then
         ngx.log(ngx.ERR, "[PoW] refusing to render unsafe challenge string")
         return M.plain(500, "Internal error")
@@ -84,7 +87,7 @@ function M.challenge_page(challenge, bits, window)
     -- a script does not have to scrape the markup for it.
     ngx.header["X-PoW-Challenge"] = challenge
     ngx.header["X-PoW-Bits"]      = tostring(bits)
-    ngx.print(HEAD, challenge, MID_BITS, bits, MID_WINDOW, window, TAIL)
+    ngx.print(HEAD, challenge, MID_BITS, bits, MID_WINDOW, window, MID_VERIFY, verify_url, TAIL)
     return ngx.exit(503)
 end
 
@@ -93,7 +96,7 @@ end
 -- Non-HTML clients get a machine-readable answer instead of a page they
 -- cannot run. An XHR receiving 11 KB of markup where it expected JSON has no
 -- path forward at all; this one does.
-function M.challenge_json(challenge, bits, window)
+function M.challenge_json(challenge, bits, window, verify_url)
     security_headers()
     ngx.status = 503
     ngx.header["Content-Type"] = "application/json"
@@ -107,7 +110,7 @@ function M.challenge_json(challenge, bits, window)
         challenge  = challenge,
         bits       = bits,
         expires_in = window,
-        verify_url = PREFIX .. "verify",
+        verify_url = verify_url,
         hash       = "sha256(rid .. nonce)",
         nonce      = "8 lowercase hex characters",
     }))

@@ -6,11 +6,11 @@
 # Drives a real nginx over HTTP and solves every challenge for real, so the
 # tests exercise the same path a browser takes.
 #
-# POW_TEST_CONF selects the server under test. The same assertions run against
+# The first argument selects the server under test. The same assertions run against
 # the split tree and against the single-file build, so the bundle cannot drift
 # from the source unnoticed:
 #
-#   POW_TEST_CONF=t/nginx-bundle.conf sh t/run.sh
+#   sh t/run.sh t/nginx-bundle.conf
 
 set -u
 
@@ -19,7 +19,7 @@ PREFIX=/tmp/pow-test
 NGINX=/usr/local/openresty/nginx/sbin/nginx
 RESTY=/usr/local/openresty/bin/resty
 LUACONF='lua_package_path "/w/lib/?.lua;/w/lib/?/init.lua;;";'
-CONF=${POW_TEST_CONF:-t/nginx.conf}
+CONF=${1:-t/nginx.conf}
 BASE=http://127.0.0.1:8080
 BODY=$PREFIX/body
 HDR=$PREFIX/hdr
@@ -57,6 +57,14 @@ hdr_has() {
 start() {
     rm -rf "$PREFIX"
     mkdir -p "$PREFIX/logs"
+    cat > "$PREFIX/options.lua" <<EOF
+return {
+    secret = "${secret-}", difficulty_bits = 12, expire = 3600,
+    rate_limit = "$rate_limit", verify_limit = "$verify_limit",
+    proxy_mode = "$proxy_mode", trusted_proxies = "$trusted_proxies",
+    bind_mode = "$bind_mode", cookie_secure = "off",
+}
+EOF
     $NGINX -p "$PREFIX" -c "$W/$CONF" 2> "$PREFIX/start.err"
     rc=$?
     if [ $rc -eq 0 ]; then sleep 1; fi
@@ -108,21 +116,15 @@ full_cycle() {
 }
 
 #############################################################################
-section "group 1: behind a trusted proxy  [conf: ${POW_TEST_CONF:-t/nginx.conf}]"
+section "group 1: behind a trusted proxy  [conf: ${1:-t/nginx.conf}]"
 #############################################################################
 
-export POW_SECRET="test-secret-that-is-at-least-32-bytes-long!!"
-export POW_DIFFICULTY_BITS=12
-export POW_EXPIRE=3600
-export POW_RATE_LIMIT=200
-export POW_VERIFY_LIMIT=200
-export POW_PROXY_MODE=proxy
-export POW_TRUSTED_PROXIES=127.0.0.0/8
-export POW_XFF_DEPTH=1
-export POW_BIND_MODE=prefix
-export POW_FAIL_MODE=closed
-export POW_COOKIE_SECURE=off
-unset POW_BYPASS_PATTERN POW_ADAPTIVE POW_ADAPTIVE_THRESHOLD 2>/dev/null
+secret="test-secret-that-is-at-least-32-bytes-long!!"
+rate_limit=200
+verify_limit=200
+proxy_mode=proxy
+trusted_proxies=127.0.0.0/8
+bind_mode=prefix
 
 if ! start; then
     printf 'not ok - nginx failed to start\n'
@@ -321,7 +323,7 @@ is "$code" "404" "an unknown asset is a 404"
 code=$(curl -s -o "$BODY" -D "$HDR" -w '%{http_code}' \
        "$BASE/__pow/..%2f..%2flib%2fpow%2fconfig.lua")
 isnt "$code" "200" "no traversal out of the asset namespace"
-body_hasnt "POW_SECRET" "no source is disclosed by a traversal attempt"
+body_hasnt "MIN_SECRET_BYTES" "no source is disclosed by a traversal attempt"
 
 code=$(get /__pow/status)
 is "$code" "200" "status endpoint responds"
@@ -331,8 +333,8 @@ body_has "counters" "status reports counters"
 section "group 1: rate limiting"
 
 stop
-export POW_RATE_LIMIT=5
-export POW_VERIFY_LIMIT=5
+rate_limit=5
+verify_limit=5
 start || { bad "restart for rate-limit group"; exit 1; }
 
 i=0
@@ -366,10 +368,10 @@ stop
 section "group 2: direct mode ignores forwarded headers"
 #############################################################################
 
-export POW_PROXY_MODE=direct
-export POW_TRUSTED_PROXIES=""
-export POW_RATE_LIMIT=200
-export POW_VERIFY_LIMIT=200
+proxy_mode=direct
+trusted_proxies=""
+rate_limit=200
+verify_limit=200
 start || { bad "start for direct-mode group"; exit 1; }
 
 get / -H 'X-Forwarded-For: 8.8.8.8' > /dev/null
@@ -392,39 +394,39 @@ stop
 section "group 3: refusing to start on an unsafe configuration"
 #############################################################################
 
-export POW_PROXY_MODE=direct
-export POW_SECRET="too-short"
+proxy_mode=direct
+secret="too-short"
 if start; then bad "started with a short secret"; stop; else ok; fi
-if grep -qF "POW_SECRET" "$PREFIX/start.err"; then ok; else
+if grep -qF "secret" "$PREFIX/start.err"; then ok; else
     bad "the secret failure is explained"; cat "$PREFIX/start.err"
 fi
-if grep -qF "env POW_SECRET" "$PREFIX/start.err"; then ok; else
-    bad "the error points at the missing env directive"
+if grep -qF "secret_file" "$PREFIX/start.err"; then ok; else
+    bad "the error points at the secret_file option"
 fi
 
-unset POW_SECRET
+unset secret
 if start; then bad "started with no secret at all"; stop; else ok; fi
 
-export POW_SECRET="test-secret-that-is-at-least-32-bytes-long!!"
-export POW_PROXY_MODE=proxy
-export POW_TRUSTED_PROXIES=""
+secret="test-secret-that-is-at-least-32-bytes-long!!"
+proxy_mode=proxy
+trusted_proxies=""
 if start; then bad "started in proxy mode with no trusted proxies"; stop; else ok; fi
-if grep -qF "POW_TRUSTED_PROXIES" "$PREFIX/start.err"; then ok; else
+if grep -qF "trusted_proxies" "$PREFIX/start.err"; then ok; else
     bad "the proxy failure is explained"
 fi
 
-export POW_TRUSTED_PROXIES="10.0.0.0/8,not-a-cidr"
+trusted_proxies="10.0.0.0/8,not-a-cidr"
 if start; then bad "started with an unparsable trusted proxy entry"; stop; else ok; fi
 
-export POW_TRUSTED_PROXIES="127.0.0.0/8"
-export POW_BIND_MODE="sideways"
+trusted_proxies="127.0.0.0/8"
+bind_mode="sideways"
 if start; then bad "started with an invalid bind mode"; stop; else ok; fi
 
 #############################################################################
 section "no unhandled errors anywhere in the run"
 #############################################################################
 
-export POW_BIND_MODE=prefix
+bind_mode=prefix
 start || { bad "final start"; exit 1; }
 get / -H 'X-Forwarded-For: 198.51.100.200' > /dev/null
 stop
