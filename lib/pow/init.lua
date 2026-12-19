@@ -11,6 +11,7 @@ local store     = require "pow.store"
 local identity  = require "pow.identity"
 local challenge = require "pow.challenge"
 local session   = require "pow.session"
+local policy    = require "pow.policy"
 local detect    = require "pow.detect"
 local render    = require "pow.render"
 local crypto    = require "pow.crypto"
@@ -61,7 +62,7 @@ function M.init(opts)
               "    lua_shared_dict pow_stats  1m;", 0)
     end
 
-    ngx.log(ngx.NOTICE, "[PoW] ready: bits=", cfg.difficulty_bits,
+    ngx.log(ngx.NOTICE, "[PoW] ready: policy=", cfg.policy, " bits=", cfg.difficulty_bits,
         " expire=", cfg.expire, " proxy_mode=", cfg.proxy_mode,
         " bind_mode=", cfg.bind_mode, " fail_mode=", cfg.fail_mode,
         " trusted_proxies=", #cfg.trusted,
@@ -96,8 +97,16 @@ local function difficulty_for(cfg, headers)
     return bits, signals, adaptive
 end
 
-local function issue_and_respond(cfg, id, headers, http_ok)
-    local bits, signals, adaptive = difficulty_for(cfg, headers)
+local function blocked(cfg)
+    store.bump("blocked")
+    if cfg.drop then return ngx.exit(444) end
+    ngx.header[cfg.header_name] = "BLOCKED"
+    return render.json(403, { error = "ip_blocked" })
+end
+
+local function issue_and_respond(cfg, id, headers, http_ok, required, step)
+    local bits, signals, adaptive = required, {}, 0
+    if not bits then bits, signals, adaptive = difficulty_for(cfg, headers) end
 
     local str, rid, window = challenge.issue(cfg, id.bind, bits)
     if not str then
@@ -105,6 +114,16 @@ local function issue_and_respond(cfg, id, headers, http_ok)
         -- answers to challenges that have not been handed out yet.
         log.err("CSPRNG_UNAVAILABLE", { ip = id.ip })
         return render.plain(503, "Temporarily unavailable")
+    end
+
+    if required then
+        local ok = store.pending(cfg, id.block_key, rid, window + 1, step)
+        if ok == nil then return render.json(503, { error = "unavailable" }) end
+        if not ok then
+            log.notice("BLOCKED", { ip = id.ip, limit = cfg.max_pending })
+            return blocked(cfg)
+        end
+        ngx.header[cfg.header_name] = "CHALLENGE"
     end
 
     store.record_issue()
@@ -128,7 +147,7 @@ end
 
 --------------------------------------------------------------------------
 
-function M.guard()
+function M.guard(route)
     local cfg = config.get()
 
     local uri = ngx.var.uri or "/"
@@ -137,8 +156,28 @@ function M.guard()
     local headers = ngx.req.get_headers()
     local id = identity.resolve(cfg, headers)
 
-    local token = session.read(cfg, headers, id.forwarded)
-    if token and session.verify(cfg, token, id.bind) then
+    local required, step
+    local token, secure = session.read(cfg, headers, id.forwarded)
+    if cfg.policy == "cerberus" then
+        ngx.header[cfg.header_name] = "FAIL"
+        if store.blocked(id.block_key) then return blocked(cfg) end
+        route = route or {}
+        if route.block_only then
+            ngx.header[cfg.header_name] = "DISABLED"
+            return
+        end
+        required = policy.difficulty(cfg, route, ngx.var)
+        local passed
+        passed, step = policy.access(cfg, token, id.bind, required)
+        if passed then
+            store.bump("passed")
+            ngx.header[cfg.header_name] = "PASS"
+            return
+        end
+        if token and not step then
+            ngx.header["Set-Cookie"] = session.set_cookie(cfg, "", secure)
+        end
+    elseif token and session.verify(cfg, token, id.bind) then
         store.bump("passed")
         return
     end
@@ -159,13 +198,13 @@ function M.guard()
         -- then reload as a GET, quietly losing whatever the client sent.
         -- Answering with the challenge as data lets the caller solve it and
         -- replay the original request intact.
-        return issue_and_respond(cfg, id, headers, false)
+        return issue_and_respond(cfg, id, headers, false, required, step)
     end
 
     -- Any body on a challenged request has to be drained before the response,
     -- or the connection cannot be reused.
     ngx.req.discard_body()
-    return issue_and_respond(cfg, id, headers, true)
+    return issue_and_respond(cfg, id, headers, true, required, step)
 end
 
 --------------------------------------------------------------------------
@@ -188,12 +227,15 @@ end
 function M.verify()
     local cfg = config.get()
 
+    local headers = ngx.req.get_headers()
+    local id = identity.resolve(cfg, headers)
+    if cfg.policy == "cerberus" then
+        ngx.header[cfg.header_name] = "FAIL"
+        if store.blocked(id.block_key) then return blocked(cfg) end
+    end
     if ngx.req.get_method() ~= "POST" then
         return render.json(405, { error = "method_not_allowed" })
     end
-
-    local headers = ngx.req.get_headers()
-    local id = identity.resolve(cfg, headers)
 
     -- Checked first: everything below this line costs more than a counter
     -- increment, and the budget is separate from the issue budget so a client
@@ -225,6 +267,9 @@ function M.verify()
         })
     end
 
+    if cfg.max_difficulty_bits and info.bits > cfg.max_difficulty_bits then
+        return render.json(403, { error = "difficulty", retry = true })
+    end
     if not challenge.valid_nonce(body.nonce) then
         return render.json(400, { error = "bad_nonce" })
     end
@@ -232,7 +277,9 @@ function M.verify()
     -- Claimed before the hash is computed, so a flood cannot occupy a worker
     -- with repeated work on one challenge. `add` is atomic: a get/set pair
     -- with verification in between lets concurrent duplicates both through.
-    local claimed, cerr = store.claim(info.rid, challenge.window(info.bits))
+    -- Cover the inclusive final second and any accepted clock skew.
+    local lifetime = info.ts + challenge.window(info.bits) - ngx.time() + 1
+    local claimed = store.claim(info.rid, math.max(1, lifetime))
     if claimed == nil then
         return render.json(503, { error = "unavailable" })
     end
@@ -243,9 +290,8 @@ function M.verify()
     end
 
     if not challenge.check_solution(info.rid, body.nonce, info.bits) then
-        -- Released so an honest client that got it wrong is not charged a
-        -- whole challenge for one bad answer.
-        store.release(info.rid)
+        -- Cerberus burns a signed attempt even when the answer is wrong.
+        if cfg.policy == "session" then store.release(info.rid) end
         store.bump("wrong_solution")
         log.notice("WRONG_SOLUTION", {
             ip = id.ip, rid = info.rid, nonce = body.nonce, bits = info.bits,
@@ -254,8 +300,18 @@ function M.verify()
     end
 
     local secure = session.is_secure(cfg, headers, id.forwarded)
-    ngx.header["Set-Cookie"] =
-        session.set_cookie(cfg, session.issue(cfg, id.bind), secure)
+    local token
+    if cfg.policy == "cerberus" then
+        local tag
+        token, tag = session.approve(cfg, id.bind, info)
+        if not store.approve(cfg, id.block_key, info.rid, tag) then
+            return render.json(503, { error = "unavailable" })
+        end
+        ngx.header[cfg.header_name] = "PASS"
+    else
+        token = session.issue(cfg, id.bind)
+    end
+    ngx.header["Set-Cookie"] = session.set_cookie(cfg, token, secure)
     ngx.header["Cache-Control"] = "no-store"
 
     store.bump("verified")

@@ -104,8 +104,19 @@ function M.resolve(cfg, headers)
     -- comes from nginx rather than the wire, so using it verbatim is safe.
     local prefix = ipaddr.prefix_key(ip) or ("raw:" .. ip)
 
-    local bind
-    if cfg.bind_mode == "none" then
+    local bind, block_key
+    if cfg.policy == "cerberus" then
+        block_key = ipaddr.block_key(ip, cfg.v4_prefix, cfg.v6_prefix)
+        -- Length-prefix the request headers so delimiters inside a field
+        -- cannot move bytes from one part of the fingerprint to another.
+        local function field(name)
+            local value = headers[name] or ""
+            if type(value) == "table" then value = value[1] end
+            return #value .. ":" .. value
+        end
+        bind = "cerberus:" .. (ipaddr.normalise(ip) or ip) .. "|" ..
+               field("user-agent") .. field("accept-language")
+    elseif cfg.bind_mode == "none" then
         bind = ""
     elseif cfg.bind_mode == "exact" then
         bind = "x:" .. (ipaddr.normalise(ip) or ip)
@@ -118,6 +129,7 @@ function M.resolve(cfg, headers)
         forwarded = forwarded,
         bind      = bind,
         rate_key  = prefix,
+        block_key = block_key,
     }
 end
 

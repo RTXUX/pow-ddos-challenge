@@ -74,6 +74,30 @@ end
 
 --------------------------------------------------------------------------
 
+-- Cerberus approvals carry the verified difficulty and a unique challenge
+-- ID. The authenticated tag doubles as the shared counter key. Separate
+-- versioning ensures a stateless s1 cookie can never grant a paid use.
+function M.approve(cfg, bind, info, now)
+    local payload = table.concat({ "s2", now or ngx.time(), info.bits, info.rid }, ".")
+    local tag = crypto.tag(cfg.k_session, payload .. "|" .. bind)
+    return payload .. "." .. tag, tag
+end
+
+function M.approval(cfg, token, bind, now)
+    if type(token) ~= "string" or #token > 128 then return nil end
+    local payload, ts, bits, rid, tag =
+        token:match("^(s2%.(%d+)%.(%d+)%.([%w_%-]+))%.([%w_%-]+)$")
+    if not payload or #rid ~= 12 then return nil end
+    if not crypto.const_eq(tag, crypto.tag(cfg.k_session, payload .. "|" .. bind)) then
+        return nil
+    end
+    now = now or ngx.time()
+    ts, bits = tonumber(ts), tonumber(bits)
+    if ts > now + CLOCK_SKEW or now - ts >= cfg.expire then return nil end
+    if bits < 8 or bits > 28 then return nil end
+    return tag, bits
+end
+
 -- Reads whichever cookie name the current scheme implies.
 --
 -- Parsed from the header rather than via $cookie_*: the secure name contains
@@ -98,7 +122,7 @@ end
 function M.set_cookie(cfg, token, secure)
     local parts = {
         M.cookie_name(secure), "=", token,
-        "; Path=/; Max-Age=", cfg.expire,
+        "; Path=/; Max-Age=", token == "" and 0 or cfg.expire,
         "; HttpOnly; SameSite=Lax",
     }
     if secure then parts[#parts + 1] = "; Secure" end

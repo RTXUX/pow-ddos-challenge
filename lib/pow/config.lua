@@ -14,6 +14,7 @@ local MIN_SECRET_BYTES = 32
 -- Defaults live here rather than being scattered through `or` expressions, so
 -- that the documented table and the code cannot drift apart.
 local DEFAULTS = {
+    policy             = "session",
     difficulty_bits    = 20,
     expire             = 86400,
     rate_limit         = 10,
@@ -40,6 +41,8 @@ local BOUNDS = {
 }
 
 local ENUMS = {
+    policy        = { session = true, cerberus = true },
+    drop          = { on = true, off = true },
     proxy_mode    = { direct = true, proxy = true, cloudflare = true },
     bind_mode     = { prefix = true, exact = true, none = true },
     fail_mode     = { open = true, closed = true },
@@ -133,6 +136,35 @@ end
 
 --------------------------------------------------------------------------
 
+-- Cerberus thresholds change who gets blocked, so reject typos instead
+-- of clamping them into a potentially much broader block.
+local function load_policy(cfg, get)
+    local function integer(key, default, lo, hi)
+        local name = "POW_" .. key:upper()
+        local raw = get(name, key)
+        if raw == nil or raw == "" then return default end
+        local n = tonumber(raw)
+        if not n or n % 1 ~= 0 or n < lo or n > hi then
+            fatal("%s must be an integer between %d and %d", name, lo, hi)
+        end
+        return n
+    end
+
+    cfg.difficulty_bits = integer("difficulty_bits", 8, 8, 28)
+    cfg.max_difficulty_bits = integer("max_difficulty_bits",
+        math.max(24, cfg.difficulty_bits), cfg.difficulty_bits, 28)
+    cfg.access_per_approval = integer("access_per_approval", 8, 1, 2147483647)
+    cfg.max_pending = integer("max_pending", 128, 1, 2147483647)
+    cfg.pending_ttl = integer("pending_ttl", 3600, 1, 2592000)
+    cfg.block_ttl = integer("block_ttl", 86400, 1, 2592000)
+    cfg.expire = integer("approval_ttl", 3600, 1, 2592000)
+    cfg.v4_prefix = integer("v4_prefix", 32, 1, 32)
+    cfg.v6_prefix = integer("v6_prefix", 64, 1, 64)
+    cfg.drop = pick_enum(get("POW_DROP", "drop"), "drop", "off") == "on"
+    cfg.header_name = get("POW_HEADER_NAME", "header_name") or "X-Cerberus-Status"
+    if not cfg.header_name:match("^[%w%-]+$") then fatal("invalid POW_HEADER_NAME") end
+end
+
 -- `opts` overrides the environment; it exists so the specs can build a
 -- configuration without mutating process state.
 function M.load(opts)
@@ -153,8 +185,16 @@ function M.load(opts)
     end
 
     local cfg = {}
+    cfg.policy = pick_enum(get("POW_POLICY", "policy"), "policy", DEFAULTS.policy)
+    if cfg.policy == "cerberus" then
+        load_policy(cfg, get)
+    else
+        cfg.difficulty_bits = clamp_int(get("POW_DIFFICULTY_BITS", "difficulty_bits"),
+                                        "difficulty_bits", DEFAULTS.difficulty_bits)
+        cfg.expire = clamp_int(get("POW_EXPIRE", "expire"), "expire", DEFAULTS.expire)
+    end
 
-    for _, k in ipairs({ "difficulty_bits", "expire", "rate_limit",
+    for _, k in ipairs({ "rate_limit",
                          "verify_limit", "xff_depth", "adaptive_threshold" }) do
         local env_name = "POW_" .. k:upper()
         cfg[k] = clamp_int(get(env_name, k), k, DEFAULTS[k])

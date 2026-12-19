@@ -31,6 +31,7 @@ local MODULES = {
     { name = "pow.challenge",        path = "lib/pow/challenge.lua" },
     { name = "pow.session",          path = "lib/pow/session.lua" },
     { name = "pow.detect",           path = "lib/pow/detect.lua" },
+    { name = "pow.policy",           path = "lib/pow/policy.lua" },
     { name = "pow.log",              path = "lib/pow/log.lua" },
     { name = "pow.render",           path = "lib/pow/render.lua" },
     { name = "pow.init",             path = "lib/pow/init.lua" },

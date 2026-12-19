@@ -585,6 +585,25 @@ function M.prefix_key(s)
     return format("6:%x:%x:%x:%x", v[1], v[2], v[3], v[4])
 end
 
+-- Configurable block prefixes are independent of the existing rate keys.
+-- net.IP.To4 in Cerberus also treats IPv4-mapped IPv6 addresses as IPv4.
+function M.block_key(ip, v4_prefix, v6_prefix)
+    local fam, v = M.parse(ip)
+    if not fam then return "raw:" .. ip end
+    if fam == 6 and v[1] == 0 and v[2] == 0 and v[3] == 0 and v[4] == 0
+       and v[5] == 0 and v[6] == 0xffff then
+        fam, v = 4, tobit(v[7] * 65536 + v[8])
+    end
+    if fam == 4 then
+        return "4/" .. v4_prefix .. ":" .. bit.tohex(band(v, v4_mask(v4_prefix)))
+    end
+    for i = 1, 4 do
+        local bits = math.max(0, math.min(16, v6_prefix - (i - 1) * 16))
+        v[i] = band(v[i], bnot(rshift(0xffff, bits)))
+    end
+    return format("6/%d:%x:%x:%x:%x", v6_prefix, v[1], v[2], v[3], v[4])
+end
+
 return M
 end
 
@@ -654,6 +673,7 @@ local MIN_SECRET_BYTES = 32
 -- Defaults live here rather than being scattered through `or` expressions, so
 -- that the documented table and the code cannot drift apart.
 local DEFAULTS = {
+    policy             = "session",
     difficulty_bits    = 20,
     expire             = 86400,
     rate_limit         = 10,
@@ -680,6 +700,8 @@ local BOUNDS = {
 }
 
 local ENUMS = {
+    policy        = { session = true, cerberus = true },
+    drop          = { on = true, off = true },
     proxy_mode    = { direct = true, proxy = true, cloudflare = true },
     bind_mode     = { prefix = true, exact = true, none = true },
     fail_mode     = { open = true, closed = true },
@@ -773,6 +795,35 @@ end
 
 --------------------------------------------------------------------------
 
+-- Cerberus thresholds change who gets blocked, so reject typos instead
+-- of clamping them into a potentially much broader block.
+local function load_policy(cfg, get)
+    local function integer(key, default, lo, hi)
+        local name = "POW_" .. key:upper()
+        local raw = get(name, key)
+        if raw == nil or raw == "" then return default end
+        local n = tonumber(raw)
+        if not n or n % 1 ~= 0 or n < lo or n > hi then
+            fatal("%s must be an integer between %d and %d", name, lo, hi)
+        end
+        return n
+    end
+
+    cfg.difficulty_bits = integer("difficulty_bits", 8, 8, 28)
+    cfg.max_difficulty_bits = integer("max_difficulty_bits",
+        math.max(24, cfg.difficulty_bits), cfg.difficulty_bits, 28)
+    cfg.access_per_approval = integer("access_per_approval", 8, 1, 2147483647)
+    cfg.max_pending = integer("max_pending", 128, 1, 2147483647)
+    cfg.pending_ttl = integer("pending_ttl", 3600, 1, 2592000)
+    cfg.block_ttl = integer("block_ttl", 86400, 1, 2592000)
+    cfg.expire = integer("approval_ttl", 3600, 1, 2592000)
+    cfg.v4_prefix = integer("v4_prefix", 32, 1, 32)
+    cfg.v6_prefix = integer("v6_prefix", 64, 1, 64)
+    cfg.drop = pick_enum(get("POW_DROP", "drop"), "drop", "off") == "on"
+    cfg.header_name = get("POW_HEADER_NAME", "header_name") or "X-Cerberus-Status"
+    if not cfg.header_name:match("^[%w%-]+$") then fatal("invalid POW_HEADER_NAME") end
+end
+
 -- `opts` overrides the environment; it exists so the specs can build a
 -- configuration without mutating process state.
 function M.load(opts)
@@ -793,8 +844,16 @@ function M.load(opts)
     end
 
     local cfg = {}
+    cfg.policy = pick_enum(get("POW_POLICY", "policy"), "policy", DEFAULTS.policy)
+    if cfg.policy == "cerberus" then
+        load_policy(cfg, get)
+    else
+        cfg.difficulty_bits = clamp_int(get("POW_DIFFICULTY_BITS", "difficulty_bits"),
+                                        "difficulty_bits", DEFAULTS.difficulty_bits)
+        cfg.expire = clamp_int(get("POW_EXPIRE", "expire"), "expire", DEFAULTS.expire)
+    end
 
-    for _, k in ipairs({ "difficulty_bits", "expire", "rate_limit",
+    for _, k in ipairs({ "rate_limit",
                          "verify_limit", "xff_depth", "adaptive_threshold" }) do
         local env_name = "POW_" .. k:upper()
         cfg[k] = clamp_int(get(env_name, k), k, DEFAULTS[k])
@@ -973,8 +1032,19 @@ function M.resolve(cfg, headers)
     -- comes from nginx rather than the wire, so using it verbatim is safe.
     local prefix = ipaddr.prefix_key(ip) or ("raw:" .. ip)
 
-    local bind
-    if cfg.bind_mode == "none" then
+    local bind, block_key
+    if cfg.policy == "cerberus" then
+        block_key = ipaddr.block_key(ip, cfg.v4_prefix, cfg.v6_prefix)
+        -- Length-prefix the request headers so delimiters inside a field
+        -- cannot move bytes from one part of the fingerprint to another.
+        local function field(name)
+            local value = headers[name] or ""
+            if type(value) == "table" then value = value[1] end
+            return #value .. ":" .. value
+        end
+        bind = "cerberus:" .. (ipaddr.normalise(ip) or ip) .. "|" ..
+               field("user-agent") .. field("accept-language")
+    elseif cfg.bind_mode == "none" then
         bind = ""
     elseif cfg.bind_mode == "exact" then
         bind = "x:" .. (ipaddr.normalise(ip) or ip)
@@ -987,6 +1057,7 @@ function M.resolve(cfg, headers)
         forwarded = forwarded,
         bind      = bind,
         rate_key  = prefix,
+        block_key = block_key,
     }
 end
 
@@ -1015,6 +1086,7 @@ local STATS_TTL    = 0      -- counters never expire on their own
 
 local dicts = { rate = nil, nonce = nil, stats = nil }
 local fail_mode = "closed"
+local enforce_approval
 
 --------------------------------------------------------------------------
 
@@ -1022,6 +1094,7 @@ local fail_mode = "closed"
 -- whether that is fatal. It is: see init.lua.
 function M.init(cfg)
     fail_mode = cfg.fail_mode
+    enforce_approval = cfg.policy == "cerberus"
     local shared = ngx.shared or {}
     local missing = {}
 
@@ -1030,6 +1103,11 @@ function M.init(cfg)
         nonce = cfg.dict_nonce,
         stats = cfg.dict_stats,
     }
+    if cfg.policy == "cerberus" then
+        wanted.approval = "pow_approval"
+        wanted.pending = "pow_pending"
+        wanted.block = "pow_block"
+    end
     for key, name in pairs(wanted) do
         dicts[key] = shared[name]
         if not dicts[key] then missing[#missing + 1] = name end
@@ -1089,11 +1167,12 @@ function M.claim(rid, ttl)
         return nil, "unavailable"
     end
 
-    local ok, err = d:add("n:" .. rid, 1, ttl)
+    local add = enforce_approval and d.safe_add or d.add
+    local ok, err = add(d, "n:" .. rid, 1, ttl)
     if ok then return true end
     if err == "exists" then return false, "replay" end
 
-    if on_failure("claim", err) then return true end
+    if on_failure("claim", err) and not enforce_approval then return true end
     return nil, err
 end
 
@@ -1102,6 +1181,87 @@ end
 function M.release(rid)
     local d = dicts.nonce
     if d then d:delete("n:" .. rid) end
+end
+
+--------------------------------------------------------------------------
+-- Cerberus policy. Never evict a live block or replay marker to make
+-- space. An allocation failure must not issue an untracked approval.
+--------------------------------------------------------------------------
+
+function M.blocked(key)
+    return dicts.block:get(key) ~= nil
+end
+
+function M.has_approval(tag)
+    return (dicts.approval:get(tag) or 0) > 0
+end
+
+function M.spend(tag)
+    -- No initial value: a missing or expired counter cannot be recreated.
+    local left = dicts.approval:incr(tag, -1)
+    return left and left >= 0
+end
+
+local function failed(what, err)
+    on_failure(what, err)
+    return nil
+end
+
+-- One pending charge per unauthenticated issue, or per live approval
+-- and target difficulty. Repeated step-ups still get fresh challenges.
+function M.pending(cfg, key, rid, window, step)
+    local d = dicts.pending
+    if step then
+        local first, err = d:safe_add(step, rid, cfg.pending_ttl)
+        if not first then
+            if err ~= "exists" then return failed("step", err) end
+            local original = d:get(step)
+            if not original then return failed("step", "expired") end
+            local ok, why = d:safe_add("alias:" .. rid, original, window)
+            if not ok then return failed("alias", why) end
+            return true
+        end
+    end
+
+    local function abort(what, err)
+        if step then d:delete(step) end
+        return failed(what, err)
+    end
+    local added, err = d:safe_add(key, 0, cfg.pending_ttl)
+    if not added and err ~= "exists" then return abort("pending", err) end
+    local count, why = d:incr(key, 1)
+    if not count then return abort("pending", why) end
+    if count > cfg.max_pending then
+        local ok, reason = dicts.block:safe_add(key, true, cfg.block_ttl)
+        if not ok and reason ~= "exists" then return abort("block", reason) end
+        d:delete(key)
+        return false
+    end
+
+    -- A receipt expires with its counter. An old solution must never
+    -- subtract from a later window, or pay off another step-up twice.
+    local ttl = d:ttl(key)
+    if not ttl or ttl <= 0 then return true end
+    if not step then ttl = math.min(ttl, window) end
+    local ok, reason = d:safe_add("due:" .. rid, 1, ttl)
+    if not ok then
+        d:incr(key, -1)
+        return abort("receipt", reason)
+    end
+    return true
+end
+
+function M.approve(cfg, key, rid, tag)
+    local ok, err = dicts.approval:safe_add(tag, cfg.access_per_approval, cfg.expire)
+    if not ok then return failed("approval", err) end
+    local d = dicts.pending
+    local original = d:get("alias:" .. rid) or rid
+    local due = "due:" .. original
+    if d:incr(due, -1) == 0 then
+        d:delete(due)
+        d:incr(key, -1)
+    end
+    return true
 end
 
 --------------------------------------------------------------------------
@@ -1385,6 +1545,30 @@ end
 
 --------------------------------------------------------------------------
 
+-- Cerberus approvals carry the verified difficulty and a unique challenge
+-- ID. The authenticated tag doubles as the shared counter key. Separate
+-- versioning ensures a stateless s1 cookie can never grant a paid use.
+function M.approve(cfg, bind, info, now)
+    local payload = table.concat({ "s2", now or ngx.time(), info.bits, info.rid }, ".")
+    local tag = crypto.tag(cfg.k_session, payload .. "|" .. bind)
+    return payload .. "." .. tag, tag
+end
+
+function M.approval(cfg, token, bind, now)
+    if type(token) ~= "string" or #token > 128 then return nil end
+    local payload, ts, bits, rid, tag =
+        token:match("^(s2%.(%d+)%.(%d+)%.([%w_%-]+))%.([%w_%-]+)$")
+    if not payload or #rid ~= 12 then return nil end
+    if not crypto.const_eq(tag, crypto.tag(cfg.k_session, payload .. "|" .. bind)) then
+        return nil
+    end
+    now = now or ngx.time()
+    ts, bits = tonumber(ts), tonumber(bits)
+    if ts > now + CLOCK_SKEW or now - ts >= cfg.expire then return nil end
+    if bits < 8 or bits > 28 then return nil end
+    return tag, bits
+end
+
 -- Reads whichever cookie name the current scheme implies.
 --
 -- Parsed from the header rather than via $cookie_*: the secure name contains
@@ -1409,7 +1593,7 @@ end
 function M.set_cookie(cfg, token, secure)
     local parts = {
         M.cookie_name(secure), "=", token,
-        "; Path=/; Max-Age=", cfg.expire,
+        "; Path=/; Max-Age=", token == "" and 0 or cfg.expire,
         "; HttpOnly; SameSite=Lax",
     }
     if secure then parts[#parts + 1] = "; Secure" end
@@ -1521,6 +1705,51 @@ function M.suspicion(headers)
 end
 
 M.MAX_BITS = MAX_BITS
+
+return M
+end
+
+--[[ ======================================================
+     pow.policy  (from lib/pow/policy.lua)
+     ====================================================== ]]
+preload["pow.policy"] = function(...)
+-- Cerberus v0.6 difficulty resolution in the Lua solver's native bit units.
+local store = require "pow.store"
+local session = require "pow.session"
+local M = {}
+
+-- nginx variables are strings. Reject decimals, exponents and signed
+-- 64-bit overflow before conversion to a Lua double.
+local function escalation(raw)
+    if type(raw) ~= "string" then return 0 end
+    local digits = raw:match("^%s*%+?(%d+)%s*$")
+    if not digits then return 0 end
+    digits = digits:gsub("^0+", "")
+    if #digits > 19 or (#digits == 19 and digits > "9223372036854775807") then
+        return 0
+    end
+    return tonumber(digits) or 0
+end
+
+function M.difficulty(cfg, route, vars)
+    local base = route.difficulty_bits or cfg.difficulty_bits
+    assert(type(base) == "number" and base % 1 == 0 and base >= 8 and base <= 28,
+           "route difficulty_bits must be an integer between 8 and 28")
+    local raised = route.difficulty_var and escalation(vars[route.difficulty_var]) or 0
+    return math.min(cfg.max_difficulty_bits, math.max(base, raised))
+end
+
+-- Check the signed fingerprint and tier before touching the budget.
+-- A live lower-tier approval remains usable while a step-up is pending.
+function M.access(cfg, token, bind, required)
+    local tag, bits = session.approval(cfg, token, bind)
+    if not tag then return false end
+    if bits >= required then return store.spend(tag) end
+    if store.has_approval(tag) then
+        return false, "step:" .. tag .. ":" .. required
+    end
+    return false
+end
 
 return M
 end
@@ -1771,6 +2000,7 @@ local store     = require "pow.store"
 local identity  = require "pow.identity"
 local challenge = require "pow.challenge"
 local session   = require "pow.session"
+local policy    = require "pow.policy"
 local detect    = require "pow.detect"
 local render    = require "pow.render"
 local crypto    = require "pow.crypto"
@@ -1821,7 +2051,7 @@ function M.init(opts)
               "    lua_shared_dict pow_stats  1m;", 0)
     end
 
-    ngx.log(ngx.NOTICE, "[PoW] ready: bits=", cfg.difficulty_bits,
+    ngx.log(ngx.NOTICE, "[PoW] ready: policy=", cfg.policy, " bits=", cfg.difficulty_bits,
         " expire=", cfg.expire, " proxy_mode=", cfg.proxy_mode,
         " bind_mode=", cfg.bind_mode, " fail_mode=", cfg.fail_mode,
         " trusted_proxies=", #cfg.trusted,
@@ -1856,8 +2086,16 @@ local function difficulty_for(cfg, headers)
     return bits, signals, adaptive
 end
 
-local function issue_and_respond(cfg, id, headers, http_ok)
-    local bits, signals, adaptive = difficulty_for(cfg, headers)
+local function blocked(cfg)
+    store.bump("blocked")
+    if cfg.drop then return ngx.exit(444) end
+    ngx.header[cfg.header_name] = "BLOCKED"
+    return render.json(403, { error = "ip_blocked" })
+end
+
+local function issue_and_respond(cfg, id, headers, http_ok, required, step)
+    local bits, signals, adaptive = required, {}, 0
+    if not bits then bits, signals, adaptive = difficulty_for(cfg, headers) end
 
     local str, rid, window = challenge.issue(cfg, id.bind, bits)
     if not str then
@@ -1865,6 +2103,16 @@ local function issue_and_respond(cfg, id, headers, http_ok)
         -- answers to challenges that have not been handed out yet.
         log.err("CSPRNG_UNAVAILABLE", { ip = id.ip })
         return render.plain(503, "Temporarily unavailable")
+    end
+
+    if required then
+        local ok = store.pending(cfg, id.block_key, rid, window + 1, step)
+        if ok == nil then return render.json(503, { error = "unavailable" }) end
+        if not ok then
+            log.notice("BLOCKED", { ip = id.ip, limit = cfg.max_pending })
+            return blocked(cfg)
+        end
+        ngx.header[cfg.header_name] = "CHALLENGE"
     end
 
     store.record_issue()
@@ -1888,7 +2136,7 @@ end
 
 --------------------------------------------------------------------------
 
-function M.guard()
+function M.guard(route)
     local cfg = config.get()
 
     local uri = ngx.var.uri or "/"
@@ -1897,8 +2145,28 @@ function M.guard()
     local headers = ngx.req.get_headers()
     local id = identity.resolve(cfg, headers)
 
-    local token = session.read(cfg, headers, id.forwarded)
-    if token and session.verify(cfg, token, id.bind) then
+    local required, step
+    local token, secure = session.read(cfg, headers, id.forwarded)
+    if cfg.policy == "cerberus" then
+        ngx.header[cfg.header_name] = "FAIL"
+        if store.blocked(id.block_key) then return blocked(cfg) end
+        route = route or {}
+        if route.block_only then
+            ngx.header[cfg.header_name] = "DISABLED"
+            return
+        end
+        required = policy.difficulty(cfg, route, ngx.var)
+        local passed
+        passed, step = policy.access(cfg, token, id.bind, required)
+        if passed then
+            store.bump("passed")
+            ngx.header[cfg.header_name] = "PASS"
+            return
+        end
+        if token and not step then
+            ngx.header["Set-Cookie"] = session.set_cookie(cfg, "", secure)
+        end
+    elseif token and session.verify(cfg, token, id.bind) then
         store.bump("passed")
         return
     end
@@ -1919,13 +2187,13 @@ function M.guard()
         -- then reload as a GET, quietly losing whatever the client sent.
         -- Answering with the challenge as data lets the caller solve it and
         -- replay the original request intact.
-        return issue_and_respond(cfg, id, headers, false)
+        return issue_and_respond(cfg, id, headers, false, required, step)
     end
 
     -- Any body on a challenged request has to be drained before the response,
     -- or the connection cannot be reused.
     ngx.req.discard_body()
-    return issue_and_respond(cfg, id, headers, true)
+    return issue_and_respond(cfg, id, headers, true, required, step)
 end
 
 --------------------------------------------------------------------------
@@ -1948,12 +2216,15 @@ end
 function M.verify()
     local cfg = config.get()
 
+    local headers = ngx.req.get_headers()
+    local id = identity.resolve(cfg, headers)
+    if cfg.policy == "cerberus" then
+        ngx.header[cfg.header_name] = "FAIL"
+        if store.blocked(id.block_key) then return blocked(cfg) end
+    end
     if ngx.req.get_method() ~= "POST" then
         return render.json(405, { error = "method_not_allowed" })
     end
-
-    local headers = ngx.req.get_headers()
-    local id = identity.resolve(cfg, headers)
 
     -- Checked first: everything below this line costs more than a counter
     -- increment, and the budget is separate from the issue budget so a client
@@ -1985,6 +2256,9 @@ function M.verify()
         })
     end
 
+    if cfg.max_difficulty_bits and info.bits > cfg.max_difficulty_bits then
+        return render.json(403, { error = "difficulty", retry = true })
+    end
     if not challenge.valid_nonce(body.nonce) then
         return render.json(400, { error = "bad_nonce" })
     end
@@ -1992,7 +2266,9 @@ function M.verify()
     -- Claimed before the hash is computed, so a flood cannot occupy a worker
     -- with repeated work on one challenge. `add` is atomic: a get/set pair
     -- with verification in between lets concurrent duplicates both through.
-    local claimed, cerr = store.claim(info.rid, challenge.window(info.bits))
+    -- Cover the inclusive final second and any accepted clock skew.
+    local lifetime = info.ts + challenge.window(info.bits) - ngx.time() + 1
+    local claimed = store.claim(info.rid, math.max(1, lifetime))
     if claimed == nil then
         return render.json(503, { error = "unavailable" })
     end
@@ -2003,9 +2279,8 @@ function M.verify()
     end
 
     if not challenge.check_solution(info.rid, body.nonce, info.bits) then
-        -- Released so an honest client that got it wrong is not charged a
-        -- whole challenge for one bad answer.
-        store.release(info.rid)
+        -- Cerberus burns a signed attempt even when the answer is wrong.
+        if cfg.policy == "session" then store.release(info.rid) end
         store.bump("wrong_solution")
         log.notice("WRONG_SOLUTION", {
             ip = id.ip, rid = info.rid, nonce = body.nonce, bits = info.bits,
@@ -2014,8 +2289,18 @@ function M.verify()
     end
 
     local secure = session.is_secure(cfg, headers, id.forwarded)
-    ngx.header["Set-Cookie"] =
-        session.set_cookie(cfg, session.issue(cfg, id.bind), secure)
+    local token
+    if cfg.policy == "cerberus" then
+        local tag
+        token, tag = session.approve(cfg, id.bind, info)
+        if not store.approve(cfg, id.block_key, info.rid, tag) then
+            return render.json(503, { error = "unavailable" })
+        end
+        ngx.header[cfg.header_name] = "PASS"
+    else
+        token = session.issue(cfg, id.bind)
+    end
+    ngx.header["Set-Cookie"] = session.set_cookie(cfg, token, secure)
     ngx.header["Cache-Control"] = "no-store"
 
     store.bump("verified")

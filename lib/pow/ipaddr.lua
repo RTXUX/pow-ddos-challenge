@@ -253,4 +253,23 @@ function M.prefix_key(s)
     return format("6:%x:%x:%x:%x", v[1], v[2], v[3], v[4])
 end
 
+-- Configurable block prefixes are independent of the existing rate keys.
+-- net.IP.To4 in Cerberus also treats IPv4-mapped IPv6 addresses as IPv4.
+function M.block_key(ip, v4_prefix, v6_prefix)
+    local fam, v = M.parse(ip)
+    if not fam then return "raw:" .. ip end
+    if fam == 6 and v[1] == 0 and v[2] == 0 and v[3] == 0 and v[4] == 0
+       and v[5] == 0 and v[6] == 0xffff then
+        fam, v = 4, tobit(v[7] * 65536 + v[8])
+    end
+    if fam == 4 then
+        return "4/" .. v4_prefix .. ":" .. bit.tohex(band(v, v4_mask(v4_prefix)))
+    end
+    for i = 1, 4 do
+        local bits = math.max(0, math.min(16, v6_prefix - (i - 1) * 16))
+        v[i] = band(v[i], bnot(rshift(0xffff, bits)))
+    end
+    return format("6/%d:%x:%x:%x:%x", v6_prefix, v[1], v[2], v[3], v[4])
+end
+
 return M

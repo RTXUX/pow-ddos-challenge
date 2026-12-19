@@ -13,6 +13,7 @@ local STATS_TTL    = 0      -- counters never expire on their own
 
 local dicts = { rate = nil, nonce = nil, stats = nil }
 local fail_mode = "closed"
+local enforce_approval
 
 --------------------------------------------------------------------------
 
@@ -20,6 +21,7 @@ local fail_mode = "closed"
 -- whether that is fatal. It is: see init.lua.
 function M.init(cfg)
     fail_mode = cfg.fail_mode
+    enforce_approval = cfg.policy == "cerberus"
     local shared = ngx.shared or {}
     local missing = {}
 
@@ -28,6 +30,11 @@ function M.init(cfg)
         nonce = cfg.dict_nonce,
         stats = cfg.dict_stats,
     }
+    if cfg.policy == "cerberus" then
+        wanted.approval = "pow_approval"
+        wanted.pending = "pow_pending"
+        wanted.block = "pow_block"
+    end
     for key, name in pairs(wanted) do
         dicts[key] = shared[name]
         if not dicts[key] then missing[#missing + 1] = name end
@@ -87,11 +94,12 @@ function M.claim(rid, ttl)
         return nil, "unavailable"
     end
 
-    local ok, err = d:add("n:" .. rid, 1, ttl)
+    local add = enforce_approval and d.safe_add or d.add
+    local ok, err = add(d, "n:" .. rid, 1, ttl)
     if ok then return true end
     if err == "exists" then return false, "replay" end
 
-    if on_failure("claim", err) then return true end
+    if on_failure("claim", err) and not enforce_approval then return true end
     return nil, err
 end
 
@@ -100,6 +108,87 @@ end
 function M.release(rid)
     local d = dicts.nonce
     if d then d:delete("n:" .. rid) end
+end
+
+--------------------------------------------------------------------------
+-- Cerberus policy. Never evict a live block or replay marker to make
+-- space. An allocation failure must not issue an untracked approval.
+--------------------------------------------------------------------------
+
+function M.blocked(key)
+    return dicts.block:get(key) ~= nil
+end
+
+function M.has_approval(tag)
+    return (dicts.approval:get(tag) or 0) > 0
+end
+
+function M.spend(tag)
+    -- No initial value: a missing or expired counter cannot be recreated.
+    local left = dicts.approval:incr(tag, -1)
+    return left and left >= 0
+end
+
+local function failed(what, err)
+    on_failure(what, err)
+    return nil
+end
+
+-- One pending charge per unauthenticated issue, or per live approval
+-- and target difficulty. Repeated step-ups still get fresh challenges.
+function M.pending(cfg, key, rid, window, step)
+    local d = dicts.pending
+    if step then
+        local first, err = d:safe_add(step, rid, cfg.pending_ttl)
+        if not first then
+            if err ~= "exists" then return failed("step", err) end
+            local original = d:get(step)
+            if not original then return failed("step", "expired") end
+            local ok, why = d:safe_add("alias:" .. rid, original, window)
+            if not ok then return failed("alias", why) end
+            return true
+        end
+    end
+
+    local function abort(what, err)
+        if step then d:delete(step) end
+        return failed(what, err)
+    end
+    local added, err = d:safe_add(key, 0, cfg.pending_ttl)
+    if not added and err ~= "exists" then return abort("pending", err) end
+    local count, why = d:incr(key, 1)
+    if not count then return abort("pending", why) end
+    if count > cfg.max_pending then
+        local ok, reason = dicts.block:safe_add(key, true, cfg.block_ttl)
+        if not ok and reason ~= "exists" then return abort("block", reason) end
+        d:delete(key)
+        return false
+    end
+
+    -- A receipt expires with its counter. An old solution must never
+    -- subtract from a later window, or pay off another step-up twice.
+    local ttl = d:ttl(key)
+    if not ttl or ttl <= 0 then return true end
+    if not step then ttl = math.min(ttl, window) end
+    local ok, reason = d:safe_add("due:" .. rid, 1, ttl)
+    if not ok then
+        d:incr(key, -1)
+        return abort("receipt", reason)
+    end
+    return true
+end
+
+function M.approve(cfg, key, rid, tag)
+    local ok, err = dicts.approval:safe_add(tag, cfg.access_per_approval, cfg.expire)
+    if not ok then return failed("approval", err) end
+    local d = dicts.pending
+    local original = d:get("alias:" .. rid) or rid
+    local due = "due:" .. original
+    if d:incr(due, -1) == 0 then
+        d:delete(due)
+        d:incr(key, -1)
+    end
+    return true
 end
 
 --------------------------------------------------------------------------
