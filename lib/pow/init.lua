@@ -54,19 +54,22 @@ function M.init(opts)
 
     local missing = store.init(cfg)
     if #missing > 0 then
+        local examples = {}
+        for _, name in ipairs(missing) do
+            examples[#examples + 1] = "    lua_shared_dict " .. name .. " 10m;"
+        end
         error("[PoW] missing lua_shared_dict zone(s): " ..
               table.concat(missing, ", ") ..
               "\n  Declare them in the http context, for example:\n" ..
-              "    lua_shared_dict pow_rate  10m;\n" ..
-              "    lua_shared_dict pow_nonce 10m;\n" ..
-              "    lua_shared_dict pow_stats  1m;", 0)
+              table.concat(examples, "\n"), 0)
     end
 
     ngx.log(ngx.NOTICE, "[PoW] ready: policy=", cfg.policy, " bits=", cfg.difficulty_bits,
         " expire=", cfg.expire, " proxy_mode=", cfg.proxy_mode,
-        " bind_mode=", cfg.bind_mode, " fail_mode=", cfg.fail_mode,
+        " bind_mode=", cfg.policy == "cerberus" and "fingerprint" or cfg.bind_mode,
+        " fail_mode=", cfg.fail_mode,
         " trusted_proxies=", #cfg.trusted,
-        " adaptive=", tostring(cfg.adaptive),
+        " adaptive=", tostring(cfg.policy == "session" and cfg.adaptive),
         " assets=", ASSETS and "embedded" or "on-disk")
 
     M._cfg = cfg

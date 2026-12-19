@@ -3,7 +3,8 @@
 Puts a computational price on unauthenticated requests. A client that wants a
 session solves a short proof-of-work in the browser; the server signs the
 challenge, verifies the answer, and issues a cookie. No third party, no
-tracking, no CAPTCHA.
+tracking, no CAPTCHA. For a request budget per solve and IP blocklisting,
+see [Cerberus policy](#cerberus-policy).
 
 ```
 GET /article
@@ -164,10 +165,105 @@ The default is `error`, which hides everything this module reports.
 | `POW_ADAPTIVE` | `on`/`off` | `off` | Raise difficulty automatically under load |
 | `POW_ADAPTIVE_THRESHOLD` | 1–1000000 | `50` | Issues per second before difficulty climbs |
 
-Values that parse but sit out of range are clamped and logged. Values that do
+For the default session policy, out-of-range numbers are clamped and logged. Values that do
 not parse fall back to the default. Configurations that cannot be made safe —
 a missing secret, a proxy mode with no trusted list, an unparsable CIDR entry —
 abort startup rather than degrade.
+
+## Cerberus policy
+
+Set `POW_POLICY=cerberus` to use the admission rules from Cerberus v0.6.0
+(`48691fd`). The default `session` policy preserves the flow above. Both
+policies use this project's SHA-256 solver, HMAC, verification endpoint,
+and cookie names. Cerberus BLAKE3 proofs and JWTs are incompatible.
+
+Keep the existing three zones and add these declarations. The sizes are
+examples. See [nginx.conf.example](nginx.conf.example) for the full set of
+environment declarations.
+
+```nginx
+# main context, with POW_POLICY=cerberus exported before nginx starts
+env POW_POLICY;
+
+# http context
+lua_shared_dict pow_pending  10m;
+lua_shared_dict pow_block     2m;
+lua_shared_dict pow_approval 20m;
+```
+
+Each successful proof grants **eight protected requests within one hour**
+by default. The first page reload spends one use. A signed `s2` cookie
+identifies the approval and solved difficulty. Its fingerprint includes
+the exact resolved IP, User-Agent and Accept-Language. Send the same values
+on challenge, verification and subsequent requests. Switching policies
+requires a new solve. The session settings `POW_BIND_MODE`, `POW_EXPIRE`,
+header suspicion scoring and adaptive difficulty apply only to `session`.
+
+An issued challenge counts against the client's IP prefix. A correct answer
+retires one pending charge. A wrong answer consumes the challenge and leaves
+the charge pending. When pending challenges **exceed** the limit, the prefix
+is blocked immediately, including verification and requests with approvals.
+The existing bypass list and unguarded locations stay outside this policy.
+The issue and verification rate limits still apply independently. A 429
+does not issue a challenge or increase the pending count.
+
+| Environment setting | Default in Cerberus mode | Meaning |
+|---|---|---|
+| `POW_DIFFICULTY_BITS` | 8 | Baseline in leading zero bits, 8–28 |
+| `POW_MAX_DIFFICULTY_BITS` | 24 or the baseline if higher | Cap, baseline through 28 |
+| `POW_ACCESS_PER_APPROVAL` | 8 | Positive request budget per solve |
+| `POW_APPROVAL_TTL` | 3600 | Approval and cookie lifetime in seconds |
+| `POW_MAX_PENDING` | 128 | Outstanding charges allowed per prefix |
+| `POW_PENDING_TTL` | 3600 | Pending window and step-up tracking time in seconds |
+| `POW_BLOCK_TTL` | 86400 | Block time in seconds |
+| `POW_V4_PREFIX` / `POW_V6_PREFIX` | 32 / 64 | Block prefixes, 1–32 and 1–64 respectively |
+| `POW_DROP` | `off` | `on` closes blocked requests with nginx 444, otherwise HTTP 403 |
+| `POW_HEADER_NAME` | `X-Cerberus-Status` | Reports PASS, CHALLENGE, FAIL, BLOCKED or DISABLED |
+
+TTL values accept 1–2592000 seconds. Invalid policy thresholds abort startup.
+Cerberus counts two bits per difficulty unit. Multiply its settings by two
+and keep them within the Lua solver's supported range. For example, a
+Cerberus difficulty of 6 corresponds to 12 bits.
+
+### Per-location and request difficulty
+
+Use the following locations with either installation. The split tree uses
+`require("pow")` and the bundle uses `require("pow.init")` after
+`init_by_lua_file`. The example assumes an nginx `map` or another trusted
+source sets `$risk_bits`.
+
+```nginx
+location /download/ {
+    access_by_lua_block {
+        require("pow").guard({ difficulty_bits = 12, difficulty_var = "risk_bits" })
+    }
+    proxy_pass http://backend;
+}
+
+location /public/ {
+    access_by_lua_block { require("pow").guard({ block_only = true }) }
+    proxy_pass http://backend;
+}
+```
+
+The location can override the global baseline in either direction. The
+variable name omits `$`. Only positive decimal integers in signed 64-bit
+range can raise the target. The maximum applies last. An approval at or above
+the target spends one use. A lower, active approval stays usable on easier
+routes. Repeated challenges for the same approval and higher target incur
+one pending charge during the pending window. A block-only location checks
+the blocklist without spending an approval or requiring a challenge.
+
+### State and capacity
+
+All workers of **one nginx instance** share the counters. Route related
+requests to the same instance. A full restart loses approvals and blocks.
+Shared zones can survive a configuration reload. Size `pow_pending` for
+prefix counters, outstanding challenges and repeated step-ups, `pow_block`
+for blocked prefixes and `pow_approval` for live approval IDs. Check
+`/__pow/status` for capacity and `store_failure`. In Cerberus mode, failure
+to allocate policy state or a replay marker returns 503 even with
+`POW_FAIL_MODE=open`. This prevents new entries from evicting live state.
 
 ## Choosing a difficulty
 
@@ -216,7 +312,7 @@ from `lib/pow/cidr/cloudflare.lua`. **Refresh it on a schedule** with
 (collapsing every visitor into one rate-limit bucket) or keeps trusting a range
 Cloudflare has released.
 
-## Session binding
+## Session binding (session policy)
 
 `POW_BIND_MODE` decides what a session is tied to.
 
@@ -292,21 +388,22 @@ make bench             # solver throughput on this machine
 make test-stock RUNTIME=docker  # stock u-sb nginx, requires Python 3 on host
 ```
 
-Except for the optional stock image test driver, everything runs in containers; nothing needs to be installed on the host
-beyond `podman` (or `docker`, via `RUNTIME=docker`). The integration suite
+The standard suite runs in containers with `podman` or `docker`
+(via `RUNTIME=docker`). The integration suite
 starts a real nginx and solves every challenge for real, including the
 configurations that are supposed to refuse to start.
 
-Current coverage: 311 unit assertions, 29 solver assertions, and 87 end-to-end
-assertions run twice — once against the split tree, once against the bundle.
-A module that fails to bundle fails the build rather than surfacing later in
-production.
+The optional stock-image suite uses two nginx workers and a random loopback
+port. It checks the fallback dependencies, real solves, concurrent approval
+spending, block and approval expiry, IPv4 and IPv6 prefixes, step-ups,
+replay rejection and connection drops. Run it after rebuilding the bundle.
 
 ## What this does and does not do
 
 It makes unauthenticated traffic cost CPU. That is effective against volume:
-scrapers, credential-stuffing sweeps, layer-7 floods, bulk collection. Each
-identity pays once per session lifetime.
+scrapers, credential-stuffing sweeps, layer-7 floods, bulk collection. Under
+the default policy each identity pays once per session lifetime. Cerberus
+mode also limits the number of protected requests per solve.
 
 It is **not**:
 
@@ -346,8 +443,8 @@ expired from an unverified timestamp both leaks and mislabels.
 **Challenge ids are claimed atomically, before the hash is computed.** A
 get/set pair with verification in between lets concurrent duplicates through.
 Claiming first also stops a flood from occupying workers with repeated work on
-one challenge; a wrong answer releases the claim so an honest client is not
-charged a whole challenge for one mistake.
+one challenge. The default session policy releases the claim on a wrong
+answer. Cerberus mode requires a fresh challenge.
 
 **Blocked responses are small.** The challenge page is about 1.5 KB and the
 styles, solver and worker are immutable static files fetched once per client.

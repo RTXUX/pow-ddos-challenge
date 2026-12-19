@@ -1,4 +1,6 @@
 # Example OpenResty configuration.
+# For ghcr.io/u-sb/nginx:1.31.11 also load its dynamic modules here.
+# include /etc/nginx/modules-enabled/*.conf;
 #
 # Read the four notes below before adapting this; each corresponds to a way
 # the module can appear to work while providing no protection at all.
@@ -10,6 +12,17 @@
 #    workers and startup aborts.
 # ---------------------------------------------------------------------------
 env POW_SECRET;
+env POW_POLICY;             # session (default) or cerberus
+env POW_MAX_DIFFICULTY_BITS;
+env POW_ACCESS_PER_APPROVAL;
+env POW_APPROVAL_TTL;
+env POW_MAX_PENDING;
+env POW_PENDING_TTL;
+env POW_BLOCK_TTL;
+env POW_V4_PREFIX;
+env POW_V6_PREFIX;
+env POW_DROP;
+env POW_HEADER_NAME;
 env POW_DIFFICULTY_BITS;
 env POW_EXPIRE;
 env POW_RATE_LIMIT;
@@ -54,6 +67,11 @@ http {
     lua_shared_dict pow_nonce 10m;   # ~150k unredeemed challenges
     lua_shared_dict pow_stats  1m;
 
+    # Required for POW_POLICY=cerberus. Omit these three in session mode.
+    lua_shared_dict pow_pending  10m;
+    lua_shared_dict pow_block     2m;
+    lua_shared_dict pow_approval 20m;
+
     lua_package_path "/opt/pow/lib/?.lua;/opt/pow/lib/?/init.lua;;";
 
     init_by_lua_block {
@@ -61,7 +79,7 @@ http {
     }
 
     gzip             on;
-    gzip_types       text/html text/css application/javascript application/json;
+    gzip_types       text/css application/javascript application/json;
     gzip_min_length  512;
 
     server {
@@ -109,6 +127,11 @@ http {
             proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;
         }
+
+        # In Cerberus mode, use guard({block_only = true}) on locations
+        # that should reject blocked prefixes without requiring approval.
+        # Use guard({difficulty_bits = 16, difficulty_var = "risk_bits"})
+        # for a location override with optional escalation from $risk_bits.
 
         # Static assets are usually not worth gating: they are cheap to serve
         # and a client that has one already passed the check for the page.
