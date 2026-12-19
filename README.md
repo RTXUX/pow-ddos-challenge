@@ -1,4 +1,4 @@
-# SHA-256 proof-of-work gate for OpenResty
+# SHA-256 proof-of-work gate for nginx Lua
 
 Puts a computational price on unauthenticated requests. A client that wants a
 session solves a short proof-of-work in the browser; the server signs the
@@ -28,12 +28,12 @@ POST /__pow/verify  {"challenge": "...", "nonce": "1a2b3c4d"}
 
 ## Requirements
 
-- OpenResty 1.21 or newer
-- `lua-resty-string` and `lua-resty-random` (both ship with OpenResty)
-
-No other runtime dependencies. HMAC-SHA256 is built on the bundled SHA-256
-rather than pulling in an OpenSSL binding; correctness is pinned by the
-RFC 4231 vectors in `spec/01-crypto.lua`.
+Use OpenResty 1.21 or newer with its bundled `resty.sha256`, `resty.random`
+and `cjson.safe`, or the stock `ghcr.io/u-sb/nginx:1.31.11` image. On that
+image the gate uses LuaJIT FFI with nginx's OpenSSL symbols and
+`libjson-c.so.5`. No additional packages are needed. Keep the default
+`include /etc/nginx/modules-enabled/*.conf;` in the main context, or load
+NDK followed by HTTP Lua as in `t/nginx-stock.conf`.
 
 ## Installation
 
@@ -289,9 +289,10 @@ make test-bundle       # the same cycle against the single file
 make bundle            # regenerate pow_ddos_challenge.lua
 make check-bundle      # fail if the single file is out of date
 make bench             # solver throughput on this machine
+make test-stock RUNTIME=docker  # stock u-sb nginx, requires Python 3 on host
 ```
 
-Everything runs in containers; nothing needs to be installed on the host
+Except for the optional stock image test driver, everything runs in containers; nothing needs to be installed on the host
 beyond `podman` (or `docker`, via `RUNTIME=docker`). The integration suite
 starts a real nginx and solves every challenge for real, including the
 configurations that are supposed to refuse to start.

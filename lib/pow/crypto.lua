@@ -1,13 +1,6 @@
--- Cryptographic primitives.
---
--- HMAC-SHA256 is built here on top of resty.sha256 rather than pulling in
--- lua-resty-openssl: the RFC 2104 construction is ~20 lines over an already
--- vetted hash, and correctness is pinned by the RFC 4231 vectors in
--- spec/01-crypto.lua. Keeping the dependency list at "what OpenResty ships"
--- matters for a module that sits in front of everything else.
-
-local resty_sha256 = require "resty.sha256"
-local resty_random = require "resty.random"
+-- Cryptographic primitives. Prefer OpenResty's helpers when installed.
+local have_sha, resty_sha256 = pcall(require, "resty.sha256")
+local have_rand, resty_random = pcall(require, "resty.random")
 local bit          = require "bit"
 
 local band, bxor, bnot   = bit.band, bit.bxor, bit.bnot
@@ -25,14 +18,34 @@ local M = {}
 -- Hashing
 --------------------------------------------------------------------------
 
--- Reused across calls: resty.sha256 objects are resettable and this module is
--- only ever entered from a single coroutine per request.
-local sha_ctx = resty_sha256:new()
-
-local function sha256(s)
-    sha_ctx:reset()
-    sha_ctx:update(s)
-    return sha_ctx:final()
+local sha256, random_bytes
+if have_sha and have_rand then
+    local ctx = resty_sha256:new()
+    sha256 = function(s)
+        ctx:reset()
+        ctx:update(s)
+        return ctx:final()
+    end
+    random_bytes = resty_random.bytes
+else
+    -- nginx-n.wtf exports its linked OpenSSL symbols to LuaJIT. Resolve
+    -- both at startup. No yields occur while the digest buffer is in use.
+    local ffi = require "ffi"
+    ffi.cdef[[
+        unsigned char *SHA256(const unsigned char *, size_t, unsigned char *);
+        int RAND_bytes(unsigned char *, int);
+    ]]
+    local hash, rand = ffi.C.SHA256, ffi.C.RAND_bytes
+    local digest = ffi.new("unsigned char[32]")
+    sha256 = function(s)
+        if hash(s, #s, digest) == nil then error("SHA256 failed") end
+        return ffi.string(digest, 32)
+    end
+    random_bytes = function(n)
+        local buf = ffi.new("unsigned char[?]", n)
+        if rand(buf, n) ~= 1 then return nil end
+        return ffi.string(buf, n)
+    end
 end
 M.sha256 = sha256
 
@@ -119,7 +132,7 @@ end
 -- hard failure: falling back to math.random would make challenge ids
 -- predictable, which is the one property the whole scheme rests on.
 function M.rand_b64url(nbytes)
-    local raw = resty_random.bytes(nbytes, true)
+    local raw = random_bytes(nbytes, true)
     if not raw then return nil end
     return M.b64url(raw)
 end

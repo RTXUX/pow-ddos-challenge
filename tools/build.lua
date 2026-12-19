@@ -21,6 +21,7 @@ local OUT_DEFAULT = "pow_ddos_challenge.lua"
 -- Order is cosmetic: preload entries are lazy, so dependencies resolve
 -- whenever they are first required.
 local MODULES = {
+    { name = "pow.json",             path = "lib/pow/json.lua" },
     { name = "pow.crypto",           path = "lib/pow/crypto.lua" },
     { name = "pow.ipaddr",           path = "lib/pow/ipaddr.lua" },
     { name = "pow.cidr.cloudflare",  path = "lib/pow/cidr/cloudflare.lua" },

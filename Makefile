@@ -53,3 +53,8 @@ check-bundle:
 	  else \
 	    echo "pow_ddos_challenge.lua is stale -- run: make bundle" >&2; exit 1; \
 	  fi'
+
+## Stock nginx compatibility (Python 3 on the host, loopback port only).
+.PHONY: test-stock
+test-stock: check-bundle
+	@RUNTIME=$(RUNTIME) python3 t/stock.py

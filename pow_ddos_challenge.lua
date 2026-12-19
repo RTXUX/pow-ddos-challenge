@@ -67,19 +67,93 @@ local preload = package.preload
 if not preload["pow.init"] then
 
 --[[ ======================================================
+     pow.json  (from lib/pow/json.lua)
+     ====================================================== ]]
+preload["pow.json"] = function(...)
+local ok, cjson = pcall(require, "cjson.safe")
+if ok then return cjson end
+
+-- The stock u-sb nginx image includes json-c. Let its bounded parser
+-- handle untrusted input, copying only the fields consumed by verify().
+local ffi = require "ffi"
+local json = ffi.load("libjson-c.so.5")
+ffi.cdef[[
+    struct json_tokener *json_tokener_new(void);
+    void json_tokener_set_flags(struct json_tokener *, int);
+    struct json_object *json_tokener_parse_ex(struct json_tokener *, const char *, int);
+    size_t json_tokener_get_parse_end(struct json_tokener *);
+    void json_tokener_free(struct json_tokener *);
+    int json_object_put(struct json_object *);
+    int json_object_get_type(const struct json_object *);
+    struct json_object *json_object_object_get(const struct json_object *, const char *);
+    const char *json_object_get_string(struct json_object *);
+    int json_object_get_string_len(const struct json_object *);
+    double json_object_get_double(const struct json_object *);
+]]
+
+local STRICT = 1
+local DOUBLE, INT, OBJECT, STRING = 2, 3, 4, 6
+local M = {}
+
+local function string_field(obj, key)
+    local value = json.json_object_object_get(obj, key)
+    if value ~= nil and json.json_object_get_type(value) == STRING then
+        return ffi.string(json.json_object_get_string(value), json.json_object_get_string_len(value))
+    end
+end
+
+function M.decode(raw)
+    local tok = json.json_tokener_new()
+    if tok == nil then return nil end
+    json.json_tokener_set_flags(tok, STRICT)
+    local obj = json.json_tokener_parse_ex(tok, raw, #raw)
+    local complete = json.json_tokener_get_parse_end(tok) == #raw
+    json.json_tokener_free(tok)
+    if obj == nil then return nil end
+
+    local body
+    if complete and json.json_object_get_type(obj) == OBJECT then
+        body = {
+            challenge = string_field(obj, "challenge"),
+            nonce = string_field(obj, "nonce"),
+            ms = string_field(obj, "ms"),
+        }
+        local ms = json.json_object_object_get(obj, "ms")
+        local kind = ms ~= nil and json.json_object_get_type(ms)
+        if kind == INT or kind == DOUBLE then body.ms = json.json_object_get_double(ms) end
+    end
+    json.json_object_put(obj)
+    return body
+end
+
+-- Responses contain only server-generated objects, strings, counters
+-- and booleans. No request data or arbitrary Lua tables are serialized.
+local function quote(s)
+    return '"' .. s:gsub('[%z\1-\31"\\]', function(c)
+        return string.format("\\u%04x", c:byte())
+    end) .. '"'
+end
+
+function M.encode(v)
+    if type(v) == "string" then return quote(v) end
+    if type(v) ~= "table" then return tostring(v) end
+    local fields = {}
+    for k, value in pairs(v) do
+        fields[#fields + 1] = quote(k) .. ":" .. M.encode(value)
+    end
+    return "{" .. table.concat(fields, ",") .. "}"
+end
+
+return M
+end
+
+--[[ ======================================================
      pow.crypto  (from lib/pow/crypto.lua)
      ====================================================== ]]
 preload["pow.crypto"] = function(...)
--- Cryptographic primitives.
---
--- HMAC-SHA256 is built here on top of resty.sha256 rather than pulling in
--- lua-resty-openssl: the RFC 2104 construction is ~20 lines over an already
--- vetted hash, and correctness is pinned by the RFC 4231 vectors in
--- spec/01-crypto.lua. Keeping the dependency list at "what OpenResty ships"
--- matters for a module that sits in front of everything else.
-
-local resty_sha256 = require "resty.sha256"
-local resty_random = require "resty.random"
+-- Cryptographic primitives. Prefer OpenResty's helpers when installed.
+local have_sha, resty_sha256 = pcall(require, "resty.sha256")
+local have_rand, resty_random = pcall(require, "resty.random")
 local bit          = require "bit"
 
 local band, bxor, bnot   = bit.band, bit.bxor, bit.bnot
@@ -97,14 +171,34 @@ local M = {}
 -- Hashing
 --------------------------------------------------------------------------
 
--- Reused across calls: resty.sha256 objects are resettable and this module is
--- only ever entered from a single coroutine per request.
-local sha_ctx = resty_sha256:new()
-
-local function sha256(s)
-    sha_ctx:reset()
-    sha_ctx:update(s)
-    return sha_ctx:final()
+local sha256, random_bytes
+if have_sha and have_rand then
+    local ctx = resty_sha256:new()
+    sha256 = function(s)
+        ctx:reset()
+        ctx:update(s)
+        return ctx:final()
+    end
+    random_bytes = resty_random.bytes
+else
+    -- nginx-n.wtf exports its linked OpenSSL symbols to LuaJIT. Resolve
+    -- both at startup. No yields occur while the digest buffer is in use.
+    local ffi = require "ffi"
+    ffi.cdef[[
+        unsigned char *SHA256(const unsigned char *, size_t, unsigned char *);
+        int RAND_bytes(unsigned char *, int);
+    ]]
+    local hash, rand = ffi.C.SHA256, ffi.C.RAND_bytes
+    local digest = ffi.new("unsigned char[32]")
+    sha256 = function(s)
+        if hash(s, #s, digest) == nil then error("SHA256 failed") end
+        return ffi.string(digest, 32)
+    end
+    random_bytes = function(n)
+        local buf = ffi.new("unsigned char[?]", n)
+        if rand(buf, n) ~= 1 then return nil end
+        return ffi.string(buf, n)
+    end
 end
 M.sha256 = sha256
 
@@ -191,7 +285,7 @@ end
 -- hard failure: falling back to math.random would make challenge ids
 -- predictable, which is the one property the whole scheme rests on.
 function M.rand_b64url(nbytes)
-    local raw = resty_random.bytes(nbytes, true)
+    local raw = random_bytes(nbytes, true)
     if not raw then return nil end
     return M.b64url(raw)
 end
@@ -1498,7 +1592,7 @@ preload["pow.render"] = function(...)
 -- attack. Styles, solver and worker live in /__pow/ as immutable static
 -- files: one fetch per client ever, not one per challenge.
 
-local cjson = require "cjson.safe"
+local json = require "pow.json"
 
 local M = {}
 
@@ -1594,7 +1688,7 @@ function M.challenge_json(challenge, bits, window)
     -- way regardless of which representation it was served.
     ngx.header["X-PoW-Challenge"] = challenge
     ngx.header["X-PoW-Bits"]      = tostring(bits)
-    ngx.print(cjson.encode({
+    ngx.print(json.encode({
         error      = "pow_required",
         challenge  = challenge,
         bits       = bits,
@@ -1610,7 +1704,7 @@ function M.json(status, body)
     ngx.status = status
     ngx.header["Content-Type"] = "application/json"
     ngx.header["Cache-Control"] = "no-store"
-    ngx.print(cjson.encode(body))
+    ngx.print(json.encode(body))
     return ngx.exit(status)
 end
 
@@ -1671,7 +1765,7 @@ preload["pow.init"] = function(...)
 --   verify() -- content_by_lua_block on /__pow/verify
 --   status() -- optional content_by_lua_block for metrics
 
-local cjson     = require "cjson.safe"
+local json     = require "pow.json"
 local config    = require "pow.config"
 local store     = require "pow.store"
 local identity  = require "pow.identity"
@@ -1846,7 +1940,7 @@ local function read_json_body()
     if not raw or raw == "" then return nil, "empty_body" end
     if #raw > MAX_BODY then return nil, "body_too_large" end
 
-    local body = cjson.decode(raw)
+    local body = json.decode(raw)
     if type(body) ~= "table" then return nil, "bad_json" end
     return body
 end

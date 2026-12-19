@@ -5,7 +5,7 @@
 --   verify() -- content_by_lua_block on /__pow/verify
 --   status() -- optional content_by_lua_block for metrics
 
-local cjson     = require "cjson.safe"
+local json     = require "pow.json"
 local config    = require "pow.config"
 local store     = require "pow.store"
 local identity  = require "pow.identity"
@@ -180,7 +180,7 @@ local function read_json_body()
     if not raw or raw == "" then return nil, "empty_body" end
     if #raw > MAX_BODY then return nil, "body_too_large" end
 
-    local body = cjson.decode(raw)
+    local body = json.decode(raw)
     if type(body) ~= "table" then return nil, "bad_json" end
     return body
 end

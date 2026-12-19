@@ -6,7 +6,7 @@
 -- attack. Styles, solver and worker live in /__pow/ as immutable static
 -- files: one fetch per client ever, not one per challenge.
 
-local cjson = require "cjson.safe"
+local json = require "pow.json"
 
 local M = {}
 
@@ -102,7 +102,7 @@ function M.challenge_json(challenge, bits, window)
     -- way regardless of which representation it was served.
     ngx.header["X-PoW-Challenge"] = challenge
     ngx.header["X-PoW-Bits"]      = tostring(bits)
-    ngx.print(cjson.encode({
+    ngx.print(json.encode({
         error      = "pow_required",
         challenge  = challenge,
         bits       = bits,
@@ -118,7 +118,7 @@ function M.json(status, body)
     ngx.status = status
     ngx.header["Content-Type"] = "application/json"
     ngx.header["Cache-Control"] = "no-store"
-    ngx.print(cjson.encode(body))
+    ngx.print(json.encode(body))
     return ngx.exit(status)
 end
 
