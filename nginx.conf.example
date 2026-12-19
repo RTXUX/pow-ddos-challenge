@@ -6,8 +6,8 @@ worker_processes auto;
 
 # ---------------------------------------------------------------------------
 # The default error_log level is `error`, which hides everything this
-#    module reports. Events are emitted at NOTICE (security-relevant) and INFO
-#    (per-request); pick the level you actually want to see.
+# module reports. Events are emitted at NOTICE (security-relevant) and INFO
+# (per-request). Pick the level you want to see.
 # ---------------------------------------------------------------------------
 error_log /var/log/nginx/error.log notice;
 
@@ -25,8 +25,7 @@ http {
 
     # ---------------------------------------------------------------------
     # Separate zones. Sharing one means a burst of challenge ids evicts the
-    #    rate counters through LRU and rate limiting switches itself off --
-    #    silently, because eviction is not an error.
+    # rate counters through LRU.
     # ---------------------------------------------------------------------
     lua_shared_dict pow_rate  10m;   # ~100k identities in flight
     lua_shared_dict pow_nonce 10m;   # ~150k unredeemed challenges
@@ -56,6 +55,14 @@ http {
         default       default;
         ~^/articles/  articles;
         ~^/reports/   reports;
+    }
+
+    # Paths in the same profile can require different signed proof levels.
+    map $uri $pow_required_bits {
+        default          20;
+        ~^/search        22;
+        ~^/api/          23;
+        ~^/downloads/    24;
     }
 
     gzip             on;
@@ -94,10 +101,10 @@ http {
 
         # -----------------------------------------------------------------
         # Attach the guard to the locations you mean to protect. Applying
-        #    it at server level catches /.well-known/acme-challenge/ (breaking
-        #    certificate renewal) and your health check (taking the backend
-        #    out of rotation on a 503). Those paths are on the module's bypass
-        #    list, but anything else you rely on is not.
+        # it at server level catches /.well-known/acme-challenge/ (breaking
+        # certificate renewal) and your health check (taking the backend
+        # out of rotation on a 503). Those paths are on the module's bypass
+        # list, but anything else you rely on is not.
         # -----------------------------------------------------------------
         location / {
             access_by_lua_block { require("pow").guard() }

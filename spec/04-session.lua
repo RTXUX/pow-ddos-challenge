@@ -115,4 +115,12 @@ t.eq(session.from_header({ cookie = { "a=1", "pow_session=abc" } }, "pow_session
 t.is_nil(read("pow_session_extra=abc"), "longer name does not match")
 t.is_nil(read("xpow_session=abc"), "suffix match does not count")
 
+t.section("stateless route difficulty")
+local tiered = session.issue(cfg, BIND, NOW, 22)
+t.ok(session.verify(cfg, tiered, BIND, NOW, 20), "stronger session passes easier route")
+t.ok(session.verify(cfg, tiered, BIND, NOW, 22), "same tier passes")
+t.ok(not session.verify(cfg, tiered, BIND, NOW, 23), "higher tier requires new proof")
+t.ok(not session.verify(cfg, token, BIND, NOW, 20), "legacy session has no tier")
+t.ok(not session.verify(cfg, tiered:gsub("%.22%.", ".24."), BIND, NOW, 24), "tier tampering")
+t.ok(not session.verify(cfg, tiered, BIND, NOW + cfg.expire, 20), "tiered session expires")
 t.finish()

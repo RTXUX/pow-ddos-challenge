@@ -124,7 +124,7 @@ local function issue_and_respond(cfg, id, headers, http_ok, required, step)
         return render.plain(503, "Temporarily unavailable")
     end
 
-    if required then
+    if cfg.policy == "cerberus" then
         local ok = cfg.store:pending(cfg, id.block_key, rid, window + 1, step)
         if ok == nil then return render.json(503, { error = "unavailable" }) end
         if not ok then
@@ -169,17 +169,24 @@ function M.guard(route)
     local headers = ngx.req.get_headers()
     local id = identity.resolve(cfg, headers)
 
-    local required, step
-    local token, secure = session.read(cfg, headers, id.forwarded)
+    route = route or {}
     if cfg.policy == "cerberus" then
         ngx.header[cfg.header_name] = "FAIL"
         if cfg.store:blocked(id.block_key) then return blocked(cfg) end
-        route = route or {}
         if route.block_only then
             ngx.header[cfg.header_name] = "DISABLED"
             return
         end
-        required = policy.difficulty(cfg, route, ngx.var)
+    end
+
+    local required, overridden = policy.difficulty(cfg, route, ngx.var)
+    if not required then
+        log.err("INVALID_REQUIRED_BITS", { uri = uri })
+        return render.plain(500, "Invalid challenge difficulty")
+    end
+    local token, secure = session.read(cfg, headers, id.forwarded)
+    local step
+    if cfg.policy == "cerberus" then
         local passed
         passed, step = policy.access(cfg, token, id.bind, required)
         if passed then
@@ -190,9 +197,13 @@ function M.guard(route)
         if token and not step then
             ngx.header["Set-Cookie"] = session.set_cookie(cfg, "", secure)
         end
-    elseif token and session.verify(cfg, token, id.bind) then
-        cfg.store:bump("passed")
-        return
+    else
+        -- Unmapped session routes retain their existing issue-time heuristics.
+        if not overridden then required = nil end
+        if token and session.verify(cfg, token, id.bind, nil, required) then
+            cfg.store:bump("passed")
+            return
+        end
     end
 
     local allowed, count = cfg.store:rate_check("i", id.rate_key, cfg.rate_limit)
@@ -325,7 +336,7 @@ function M.verify()
         end
         ngx.header[cfg.header_name] = "PASS"
     else
-        token = session.issue(cfg, id.bind)
+        token = session.issue(cfg, id.bind, nil, info.bits)
     end
     ngx.header["Set-Cookie"] = session.set_cookie(cfg, token, secure)
     ngx.header["Cache-Control"] = "no-store"

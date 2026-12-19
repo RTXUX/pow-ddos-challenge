@@ -51,6 +51,17 @@ for _, raw in ipairs({ "0", "12.5", "-15", "1e2", "0xff", "9223372036854775808",
     t.eq(bits(nil, raw), 12, "ignore " .. raw)
 end
 
+t.section("nginx required bits")
+local vars = {pow_required_bits = "21", risk = "23"}
+t.eq(policy.difficulty(cfg, {}, vars), 21, "nginx route baseline")
+t.eq(policy.difficulty(cfg, {difficulty_bits = 16}, vars), 16, "literal override wins")
+t.eq(policy.difficulty(cfg, {difficulty_var = "risk"}, vars), 23, "risk raises mapped baseline")
+t.eq(policy.difficulty(cfg, {}, {pow_required_bits = "28"}), 24, "mapped cap")
+t.eq(policy.difficulty(cfg, {}, {pow_required_bits = ""}), 12, "empty uses profile")
+for _, bad in ipairs({"oops", "21.5", "1e1", "7", "29"}) do
+    t.is_nil(policy.difficulty(cfg, {}, {pow_required_bits = bad}), "invalid map " .. bad)
+end
+
 t.section("authenticated approval")
 local now = 1800000000
 local info = { rid = "AAAAAAAAAAAA", bits = 12 }

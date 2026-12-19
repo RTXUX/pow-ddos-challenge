@@ -15,12 +15,25 @@ local function escalation(raw)
     return tonumber(digits) or 0
 end
 
+-- A trusted nginx map supplies the location baseline. A literal Lua
+-- location override takes precedence. A separate request variable can
+-- only raise that baseline. Invalid nonempty settings fail closed.
 function M.difficulty(cfg, route, vars)
-    local base = route.difficulty_bits or cfg.difficulty_bits
-    assert(type(base) == "number" and base % 1 == 0 and base >= 8 and base <= 28,
-           "route difficulty_bits must be an integer between 8 and 28")
+    local base = route.difficulty_bits
+    if base == nil then
+        local mapped = vars.pow_required_bits
+        if mapped and mapped ~= "" then
+            if not mapped:match("^%d+$") then return nil end
+            base = tonumber(mapped)
+        end
+    end
+    local overridden = base ~= nil
+    if not overridden then base = cfg.difficulty_bits end
+    if type(base) ~= "number" or base % 1 ~= 0 or base < 8 or base > 28 then
+        return nil
+    end
     local raised = route.difficulty_var and escalation(vars[route.difficulty_var]) or 0
-    return math.min(cfg.max_difficulty_bits, math.max(base, raised))
+    return math.min(cfg.max_difficulty_bits or 28, math.max(base, raised)), overridden or raised > base
 end
 
 -- Check the signed fingerprint and tier before touching the budget.

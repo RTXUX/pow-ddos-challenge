@@ -31,10 +31,17 @@ def solution(challenge):
 
 class Stock(unittest.TestCase):
     @contextmanager
-    def server(self, bundle, **settings):
+    def server(self, bundle, mapped=False, **settings):
         options = {"difficulty_bits": 8, **settings}
         loader = 'dofile("/w/pow_ddos_challenge.lua")' if bundle else 'require("pow.init")'
         with tempfile.TemporaryDirectory() as tmp:
+            mapping = Path(tmp) / "test-map.conf"
+            mapping.write_text("""map $uri $pow_required_bits {
+                default          20;
+                ~^/search        22;
+                ~^/api/          23;
+                ~^/downloads/    24;
+            }""" if mapped else "")
             key = Path(tmp) / "pow.key"
             key.write_bytes(os.urandom(32))
             script = Path(tmp) / "test-options.lua"
@@ -50,6 +57,7 @@ class Stock(unittest.TestCase):
             }}""")
             cid = container("run", "-d", "-v", f"{ROOT}:/w:ro", "-p", "127.0.0.1::8080",
                             "-v", f"{key}:/tmp/pow.key:ro", "-v", f"{script}:/tmp/test-options.lua:ro",
+                            "-v", f"{mapping}:/tmp/test-map.conf:ro",
                             "--entrypoint", "nginx", IMAGE, "-g", "daemon off;",
                             "-c", "/w/t/nginx-stock.conf")
             with self.running(cid):
@@ -132,7 +140,7 @@ class Stock(unittest.TestCase):
                     _, _, data = self.request(path, 503)
                     return json.loads(data)
 
-                api = issue("/api/a")
+                api = issue("/api/profile/a")
                 other = issue("/other/")
                 self.assertEqual(api["bits"], 9)
                 self.assertEqual(other["bits"], 10)
@@ -146,9 +154,9 @@ class Stock(unittest.TestCase):
                 _, headers, _ = self.request(other["verify_url"], 204, solution(other["challenge"]))
                 second = headers["Set-Cookie"].split(";")[0]
                 both = cookie + "; " + second
-                self.request("/api/b", 200, cookie=both)
-                self.request("/api/a", 503, cookie=both)
-                self.request("/api/b", 403)
+                self.request("/api/profile/b", 200, cookie=both)
+                self.request("/api/profile/a", 503, cookie=both)
+                self.request("/api/profile/b", 403)
                 self.request("/other/", 503, cookie=cookie.replace("-api=", "-other="))
                 self.request("/other/", 200, cookie=both)
                 _, _, html = self.request("/other/", 503, extra={"Accept": "text/html"})
@@ -157,6 +165,29 @@ class Stock(unittest.TestCase):
                 self.assertEqual(json.loads(data)["counters"]["blocked"], 1)
                 _, _, data = self.request("/__pow/status?profile=other", 200)
                 self.assertNotIn("blocked", json.loads(data)["counters"])
+
+    def test_required_bits_map(self):
+        for mode in ("session", "cerberus"):
+            for bundle in (False, True):
+                with self.subTest(mode=mode, bundle=bundle), self.server(
+                    bundle, mapped=True, policy=mode, rate_limit=100
+                ):
+                    def mapped_challenge(path, bits, cookie=None):
+                        _, headers, data = self.request(path, 503, cookie=cookie)
+                        self.assertNotIn("Set-Cookie", headers)
+                        self.assertEqual(headers["X-PoW-Bits"], str(bits))
+                        self.assertEqual(json.loads(data)["bits"], bits)
+                        challenge = headers["X-PoW-Challenge"]
+                        self.assertEqual(challenge.split(".")[2], str(bits))
+                        return challenge
+
+                    ch = mapped_challenge("/", 20)
+                    _, headers, _ = self.request("/__pow/verify", 204, solution(ch))
+                    low = headers["Set-Cookie"].split(";")[0]
+                    mapped_challenge("/search?q=abc", 22, low)
+                    mapped_challenge("/api/item", 23, low)
+                    mapped_challenge("/downloads/file", 24, low)
+                    self.request("/", 200, cookie=low)
 
     def test_budget_and_binding(self):
         for bundle in (False, True):

@@ -1481,7 +1481,9 @@ preload["pow.session"] = function(...)
 -- Session token and cookie handling.
 --
 -- Wire format:
---     s1.<issued_at>.<tag>
+--     s1.<issued_at>.<tag>         (legacy, no route difficulty)
+--     s2.<issued_at>.<bits>.<rid>.<tag>  (Cerberus approval)
+--     s3.<issued_at>.<bits>.<tag>   (stateless session)
 --
 -- The issue time travels inside the signed token, so validity is measured
 -- from when the work was actually done. Deriving the token from a global time
@@ -1529,18 +1531,32 @@ end
 
 --------------------------------------------------------------------------
 
-function M.issue(cfg, bind, now)
+function M.issue(cfg, bind, now, bits)
     local issued_at = now or ngx.time()
+    if bits then
+        local payload = "s3." .. issued_at .. "." .. bits
+        return payload .. "." .. crypto.tag(cfg.k_session, payload .. "|" .. bind)
+    end
     return "s1." .. issued_at .. "." .. sign(cfg, bind, issued_at)
 end
 
-function M.verify(cfg, token, bind, now)
+function M.verify(cfg, token, bind, now, required)
     if type(token) ~= "string" or #token < 10 or #token > 128 then
         return false
     end
 
-    local ts, tag = token:match("^s1%.(%d+)%.([A-Za-z0-9_%-]+)$")
-    if not ts then return false end
+    local payload, ts, bits, tag = token:match("^(s3%.(%d+)%.(%d+))%.([%w_%-]+)$")
+    if payload then
+        if not crypto.const_eq(tag, crypto.tag(cfg.k_session, payload .. "|" .. bind)) then
+            return false
+        end
+        if tonumber(bits) < (required or cfg.difficulty_bits) then return false end
+    else
+        -- A legacy cookie cannot demonstrate which tier it solved.
+        if required then return false end
+        ts, tag = token:match("^s1%.(%d+)%.([%w_%-]+)$")
+        if not ts or not crypto.const_eq(tag, sign(cfg, bind, ts)) then return false end
+    end
 
     ts = tonumber(ts)
     if not ts then return false end
@@ -1549,7 +1565,7 @@ function M.verify(cfg, token, bind, now)
     if ts > now + CLOCK_SKEW then return false end
     if now - ts >= cfg.expire then return false end
 
-    return crypto.const_eq(tag, sign(cfg, bind, ts))
+    return true
 end
 
 --------------------------------------------------------------------------
@@ -1739,12 +1755,25 @@ local function escalation(raw)
     return tonumber(digits) or 0
 end
 
+-- A trusted nginx map supplies the location baseline. A literal Lua
+-- location override takes precedence. A separate request variable can
+-- only raise that baseline. Invalid nonempty settings fail closed.
 function M.difficulty(cfg, route, vars)
-    local base = route.difficulty_bits or cfg.difficulty_bits
-    assert(type(base) == "number" and base % 1 == 0 and base >= 8 and base <= 28,
-           "route difficulty_bits must be an integer between 8 and 28")
+    local base = route.difficulty_bits
+    if base == nil then
+        local mapped = vars.pow_required_bits
+        if mapped and mapped ~= "" then
+            if not mapped:match("^%d+$") then return nil end
+            base = tonumber(mapped)
+        end
+    end
+    local overridden = base ~= nil
+    if not overridden then base = cfg.difficulty_bits end
+    if type(base) ~= "number" or base % 1 ~= 0 or base < 8 or base > 28 then
+        return nil
+    end
     local raised = route.difficulty_var and escalation(vars[route.difficulty_var]) or 0
-    return math.min(cfg.max_difficulty_bits, math.max(base, raised))
+    return math.min(cfg.max_difficulty_bits or 28, math.max(base, raised)), overridden or raised > base
 end
 
 -- Check the signed fingerprint and tier before touching the budget.
@@ -2124,7 +2153,7 @@ local function issue_and_respond(cfg, id, headers, http_ok, required, step)
         return render.plain(503, "Temporarily unavailable")
     end
 
-    if required then
+    if cfg.policy == "cerberus" then
         local ok = cfg.store:pending(cfg, id.block_key, rid, window + 1, step)
         if ok == nil then return render.json(503, { error = "unavailable" }) end
         if not ok then
@@ -2169,17 +2198,24 @@ function M.guard(route)
     local headers = ngx.req.get_headers()
     local id = identity.resolve(cfg, headers)
 
-    local required, step
-    local token, secure = session.read(cfg, headers, id.forwarded)
+    route = route or {}
     if cfg.policy == "cerberus" then
         ngx.header[cfg.header_name] = "FAIL"
         if cfg.store:blocked(id.block_key) then return blocked(cfg) end
-        route = route or {}
         if route.block_only then
             ngx.header[cfg.header_name] = "DISABLED"
             return
         end
-        required = policy.difficulty(cfg, route, ngx.var)
+    end
+
+    local required, overridden = policy.difficulty(cfg, route, ngx.var)
+    if not required then
+        log.err("INVALID_REQUIRED_BITS", { uri = uri })
+        return render.plain(500, "Invalid challenge difficulty")
+    end
+    local token, secure = session.read(cfg, headers, id.forwarded)
+    local step
+    if cfg.policy == "cerberus" then
         local passed
         passed, step = policy.access(cfg, token, id.bind, required)
         if passed then
@@ -2190,9 +2226,13 @@ function M.guard(route)
         if token and not step then
             ngx.header["Set-Cookie"] = session.set_cookie(cfg, "", secure)
         end
-    elseif token and session.verify(cfg, token, id.bind) then
-        cfg.store:bump("passed")
-        return
+    else
+        -- Unmapped session routes retain their existing issue-time heuristics.
+        if not overridden then required = nil end
+        if token and session.verify(cfg, token, id.bind, nil, required) then
+            cfg.store:bump("passed")
+            return
+        end
     end
 
     local allowed, count = cfg.store:rate_check("i", id.rate_key, cfg.rate_limit)
@@ -2325,7 +2365,7 @@ function M.verify()
         end
         ngx.header[cfg.header_name] = "PASS"
     else
-        token = session.issue(cfg, id.bind)
+        token = session.issue(cfg, id.bind, nil, info.bits)
     end
     ngx.header["Set-Cookie"] = session.set_cookie(cfg, token, secure)
     ngx.header["Cache-Control"] = "no-store"

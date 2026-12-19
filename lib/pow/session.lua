@@ -1,7 +1,9 @@
 -- Session token and cookie handling.
 --
 -- Wire format:
---     s1.<issued_at>.<tag>
+--     s1.<issued_at>.<tag>         (legacy, no route difficulty)
+--     s2.<issued_at>.<bits>.<rid>.<tag>  (Cerberus approval)
+--     s3.<issued_at>.<bits>.<tag>   (stateless session)
 --
 -- The issue time travels inside the signed token, so validity is measured
 -- from when the work was actually done. Deriving the token from a global time
@@ -49,18 +51,32 @@ end
 
 --------------------------------------------------------------------------
 
-function M.issue(cfg, bind, now)
+function M.issue(cfg, bind, now, bits)
     local issued_at = now or ngx.time()
+    if bits then
+        local payload = "s3." .. issued_at .. "." .. bits
+        return payload .. "." .. crypto.tag(cfg.k_session, payload .. "|" .. bind)
+    end
     return "s1." .. issued_at .. "." .. sign(cfg, bind, issued_at)
 end
 
-function M.verify(cfg, token, bind, now)
+function M.verify(cfg, token, bind, now, required)
     if type(token) ~= "string" or #token < 10 or #token > 128 then
         return false
     end
 
-    local ts, tag = token:match("^s1%.(%d+)%.([A-Za-z0-9_%-]+)$")
-    if not ts then return false end
+    local payload, ts, bits, tag = token:match("^(s3%.(%d+)%.(%d+))%.([%w_%-]+)$")
+    if payload then
+        if not crypto.const_eq(tag, crypto.tag(cfg.k_session, payload .. "|" .. bind)) then
+            return false
+        end
+        if tonumber(bits) < (required or cfg.difficulty_bits) then return false end
+    else
+        -- A legacy cookie cannot demonstrate which tier it solved.
+        if required then return false end
+        ts, tag = token:match("^s1%.(%d+)%.([%w_%-]+)$")
+        if not ts or not crypto.const_eq(tag, sign(cfg, bind, ts)) then return false end
+    end
 
     ts = tonumber(ts)
     if not ts then return false end
@@ -69,7 +85,7 @@ function M.verify(cfg, token, bind, now)
     if ts > now + CLOCK_SKEW then return false end
     if now - ts >= cfg.expire then return false end
 
-    return crypto.const_eq(tag, sign(cfg, bind, ts))
+    return true
 end
 
 --------------------------------------------------------------------------

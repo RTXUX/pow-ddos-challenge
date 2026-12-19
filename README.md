@@ -186,6 +186,37 @@ clients must use the returned `verify_url`, including any `?profile=api`
 query. Verification authenticates the profile through its signing key.
 Deploy the updated browser script together with the server code.
 
+### Per-route difficulty
+
+Put this map in the nginx `http` context. Both policies read
+`$pow_required_bits` automatically on each protected request.
+Keep routes on the same profile to share approvals across difficulty levels.
+
+```nginx
+map $uri $pow_required_bits {
+    default          20;
+    ~^/search        22;
+    ~^/api/          23;
+    ~^/downloads/    24;
+}
+```
+
+For example, a 20-bit cookie triggers a 22-bit challenge on `/search`
+and remains valid at `/`. A 24-bit cookie satisfies all four routes in the
+same profile. Verification uses the signed difficulty of the challenge
+issued by the protected route, regardless of the map value at `/__pow/verify`.
+
+A nonempty value sets the baseline directly, in the range 8–28. Invalid
+values return HTTP 500. An empty or undefined variable uses the profile's
+`difficulty_bits`. A literal `guard({ difficulty_bits = 16 })` takes
+precedence over the map. The optional `difficulty_var` can then raise
+the result, subject to the Cerberus profile's `max_difficulty_bits`.
+
+On mapped routes the session policy uses the specified bits without
+adding suspicion or adaptive adjustments. New stateless cookies (`s3`)
+sign the solved difficulty. A legacy `s1` cookie needs a fresh solve on
+a route with an explicit difficulty.
+
 ### Settings
 
 | Option | Range | Default | Notes |
@@ -262,7 +293,7 @@ Cerberus counts two bits per difficulty unit. Multiply its settings by two
 and keep them within the Lua solver's supported range. For example, a
 Cerberus difficulty of 6 corresponds to 12 bits.
 
-### Per-location and request difficulty
+### Additional Cerberus location options
 
 Use the following locations with either installation. The split tree uses
 `require("pow")` and the bundle uses `require("pow.init")` after
@@ -283,8 +314,7 @@ location /public/ {
 }
 ```
 
-The location can override the global baseline in either direction. The
-variable name omits `$`. Only positive decimal integers in signed 64-bit
+The variable name in `difficulty_var` omits `$`. Only positive decimal integers in signed 64-bit
 range can raise the target. The maximum applies last. An approval at or above
 the target spends one use. A lower, active approval stays usable on easier
 routes. Repeated challenges for the same approval and higher target incur
@@ -432,9 +462,9 @@ starts a real nginx and solves every challenge for real, including the
 configurations that are supposed to refuse to start.
 
 The optional stock-image suite uses two nginx workers and a random loopback
-port. It checks the fallback dependencies, real solves, concurrent approval
-spending, block and approval expiry, IPv4 and IPv6 prefixes, step-ups,
-replay rejection and connection drops. Run it after rebuilding the bundle.
+port. It checks the fallback dependencies, profile isolation, route maps,
+real solves, concurrent approval spending, block and approval expiry, IPv4
+and IPv6 prefixes, step-ups, replay rejection and connection drops. Run it after rebuilding the bundle.
 
 ## What this does and does not do
 
