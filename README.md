@@ -6,6 +6,9 @@ challenge, verifies the answer, and issues a cookie. No third party, no
 tracking, no CAPTCHA. For a request budget per solve and IP blocklisting,
 see [Cerberus policy](#cerberus-policy).
 
+**[Deployment guide](DEPLOYMENT.md)** · Install the gate on an existing nginx
+site, configure policies by path, verify a rollout, and roll back changes.
+
 ```
 GET /article
   |
@@ -129,10 +132,10 @@ eviction is not an error.
 
 ### 3. Attach the guard to the locations you mean to protect
 
-Putting `access_by_lua_block` at server level catches
-`/.well-known/acme-challenge/` — breaking certificate renewal — and your health
-check, taking the backend out of rotation on a 503. Both are on the bypass
-list, but anything else you rely on is not.
+Attach the guard to protected locations. The built-in bypass covers
+`/.well-known/`, including ACME challenges. Give health checks their own
+unguarded location so a challenge response cannot take the backend out of
+rotation.
 
 ### 4. Raise the log level
 
