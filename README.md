@@ -1,34 +1,55 @@
 # SHA-256 proof-of-work gate for nginx Lua
 
-Puts a computational price on unauthenticated requests. A client that wants a
-session solves a short proof-of-work in the browser; the server signs the
-challenge, verifies the answer, and issues a cookie. No third party, no
-tracking, no CAPTCHA. For a request budget per solve and IP blocklisting,
-see [Cerberus policy](#cerberus-policy).
+nginx asks a client to solve a SHA-256 puzzle before serving a protected
+request. A browser solves it locally and reloads the page. An
+[API client](#programmatic-clients) receives a JSON challenge and can retry
+its original request after verification.
 
 **[Deployment guide](DEPLOYMENT.md)** · Install the gate on an existing nginx
 site, configure policies by path, verify a rollout, and roll back changes.
 
-```
-GET /article
-  |
-  +- URI on the bypass list? ------------------- yes -> pass through
-  +- valid __Host-pow cookie? ------------------ yes -> pass through
-  +- issue budget exhausted? ------------------- yes -> 429, empty body
-  |
-  +- browser navigation -> 503 + challenge page (~1.5 KB)
-     other client       -> 503 + JSON {"error":"pow_required", ...}
-        |
-        | workers search rid||nonce for a hash with N leading zero bits
-        v
-POST /__pow/verify  {"challenge": "...", "nonce": "1a2b3c4d"}
-  |
-  +- verify budget, field shapes, signature, freshness
-  +- claim the challenge id atomically (single use)
-  +- check the hash
-  |
-  +- 204 + Set-Cookie: __Host-pow=...
-```
+## Choose a policy
+
+Use **`session`** for pages where one solve should cover a visit. Use
+**[`cerberus`](#cerberus-policy)** when clients should repeat the work
+after a fixed number of requests or when too many unanswered challenges
+should temporarily block an IP prefix.
+
+| Default behavior | `session` (default) | `cerberus` |
+|---|---|---|
+| Access per solve | Unlimited requests for 24 hours | 8 requests or 1 hour, whichever comes first |
+| Baseline without a route override | 20 bits | 8 bits |
+| Cookie binding | IPv4 /24 or IPv6 /64, configurable | Exact client IP, User-Agent and Accept-Language |
+| Higher difficulty on another route | Requires a stronger proof | Requires a stronger proof without spending a use |
+| Wrong solution | Can retry the same challenge | Must fetch a new challenge |
+| Blocking for unanswered challenges | Disabled | 24 hours after exceeding 128 pending challenges |
+| Server-side approval counter | None | Shared across workers on one nginx instance |
+
+Use [`$pow_required_bits`](#per-route-difficulty) to set the cost of a
+solve by path. Use [`$pow_profile`](#named-profiles) to give paths separate
+cookies, request budgets and blocklists. A stronger proof covers easier
+routes within the same profile.
+
+### How a request passes the gate
+
+1. The guard selects the profile and skips bypassed paths. Cerberus checks
+   the blocklist before accepting any cookie. A blocked prefix gets HTTP
+   403 or a closed connection if `drop` is enabled.
+2. The guard checks the cookie's signature, lifetime, client binding and
+   solved difficulty. If they pass, Cerberus atomically spends one use
+   from the approval. nginx admits the request only if a use was available.
+3. A client that needs a proof receives HTTP 503 with a challenge page or
+   JSON, subject to rate and pending limits. The client searches for a
+   nonce that gives the requested number of leading zero bits.
+4. The client POSTs the challenge and nonce to the supplied `verify_url`.
+   nginx checks the signature, freshness, replay state and proof. Success
+   returns HTTP 204 with a signed cookie. The client then retries the request.
+
+Both policies limit challenge issuance and verification separately. By
+default each profile allows **10 challenges and 30 verification attempts
+per minute** per IPv4 /24 or IPv6 /64. Exceeding either limit returns
+HTTP 429 with `Retry-After`. A 429 adds no pending charge. Cerberus uses
+separate, configurable prefixes for blocking.
 
 ## Requirements
 
@@ -118,7 +139,10 @@ The gate no longer reads environment variables. Migrate old settings into
 the table passed to `init` and reload nginx. Replace the old bundle's
 `init_by_lua_file` with the `init_by_lua_block` shown above.
 
-### 2. Declare three separate shared zones
+### 2. Declare the shared zones
+
+Both policies require these three zones in the nginx `http` block. If any
+profile uses Cerberus, also declare its [three additional zones](#cerberus-policy).
 
 ```nginx
 lua_shared_dict pow_rate  10m;
@@ -126,9 +150,8 @@ lua_shared_dict pow_nonce 10m;
 lua_shared_dict pow_stats  1m;
 ```
 
-Sharing one zone means a burst of challenge ids evicts the rate counters
-through LRU, and rate limiting switches itself off — silently, because
-eviction is not an error.
+Keep rate counters, replay markers and statistics in separate zones so a
+burst of entries in one cannot evict entries in another.
 
 ### 3. Attach the guard to the locations you mean to protect
 
@@ -151,29 +174,34 @@ The default is `error`, which hides everything this module reports.
 
 Top-level options configure `default`. Each entry in `profiles` inherits
 those explicit options and can override them independently. Settings are
-validated during startup. Use nginx `map` to select a profile by URI.
+validated during startup. In this [deployment example](DEPLOYMENT.md),
+most paths use Cerberus. Articles get a 30-minute session and reports get
+their own two-use approvals. For the bundle, pass the same options to
+`dofile("/opt/pow/pow_ddos_challenge.lua").init` as in [Single file](#single-file).
 
 ```nginx
 # http context
 init_by_lua_block {
     require("pow").init {
         secret_file = "/etc/nginx/pow.key",
+        policy = "cerberus",
+        difficulty_bits = 20,
         profiles = {
-            api = { policy = "cerberus", access_per_approval = 2 },
-            archive = { difficulty_bits = 22, expire = 600 },
+            articles = { policy = "session", expire = 1800 },
+            reports = { access_per_approval = 2, max_pending = 32 },
         },
     }
 }
 
 map $uri $pow_profile {
     default       default;
-    ~^/api/       api;
-    ~^/archive/   archive;
+    ~^/articles/  articles;
+    ~^/reports/   reports;
 }
 ```
 
 Alternatively, put `set $pow_profile default;` in the server and
-`set $pow_profile api;` inside a protected location. Call `guard()` as
+`set $pow_profile reports;` inside a protected location. Call `guard()` as
 usual. An undefined variable selects `default`. Unknown names fail closed.
 Names start with a lowercase letter and contain up to 48 lowercase letters,
 digits, hyphens or underscores. Select profiles using trusted nginx rules.
@@ -181,11 +209,11 @@ digits, hyphens or underscores. Select profiles using trusted nginx rules.
 Locations using one profile share approvals, blocks and limits. Different
 profiles use separate signing keys, cookie names, rate budgets, counters and
 blocklists within the same shared memory zones. Named cookies have a suffix
-such as `pow_session-api`. Query `/__pow/status?profile=api` for their counters.
-Keep the status location restricted.
+such as `pow_session-reports`. Query `/__pow/status?profile=reports` for
+that profile's counters. Keep the status location restricted.
 
 The browser submits to the verification URL in the page. Programmatic
-clients must use the returned `verify_url`, including any `?profile=api`
+clients must use the returned `verify_url`, including any `?profile=reports`
 query. Verification authenticates the profile through its signing key.
 Deploy the updated browser script together with the server code.
 
@@ -204,10 +232,26 @@ map $uri $pow_required_bits {
 }
 ```
 
-For example, a 20-bit cookie triggers a 22-bit challenge on `/search`
-and remains valid at `/`. A 24-bit cookie satisfies all four routes in the
-same profile. Verification uses the signed difficulty of the challenge
-issued by the protected route, regardless of the map value at `/__pow/verify`.
+Each extra bit doubles the expected work. With the two maps above, all
+four routes below share the `default` profile.
+
+| Example request | Required bits | Expected attempts | Relative work |
+|---|---:|---:|---:|
+| `/` | 20 | 1,048,576 | 1× |
+| `/search?q=nginx` | 22 | 4,194,304 | 4× |
+| `/api/items` | 23 | 8,388,608 | 8× |
+| `/downloads/file` | 24 | 16,777,216 | 16× |
+
+Suppose a client solves 20 bits at `/` and has seven uses left after
+the page reload. Opening `/downloads/file` triggers a **step-up** to 24
+bits. The challenge leaves all seven uses available on 20-bit routes.
+Repeated requests for that same step-up with the active approval count
+as one pending charge during the pending window.
+
+Solving the 24-bit challenge gives the browser a fresh eight-use approval
+that covers all four routes. The download retry spends its first use.
+The verifier checks the signed difficulty from the original challenge,
+regardless of the map value at `/__pow/verify`.
 
 A nonempty value sets the baseline directly, in the range 8–28. Invalid
 values return HTTP 500. An empty or undefined variable uses the profile's
@@ -226,10 +270,10 @@ a route with an explicit difficulty.
 |---|---|---|---|
 | `secret_file` or `secret` | ≥ 32 bytes | **required** | Specify one |
 | `policy` | `session` or `cerberus` | `session` | Admission policy |
-| `difficulty_bits` | 8–28 | `20` | Leading zero bits; each step doubles the cost |
+| `difficulty_bits` | 8–28 | `20` for session, `8` for Cerberus | Baseline leading zero bits |
 | `expire` | 60–2592000 | `86400` | Session lifetime, from the moment of solving |
-| `rate_limit` | 1–100000 | `10` | Challenges issued per identity per minute |
-| `verify_limit` | 1–100000 | `30` | Verification attempts per identity per minute |
+| `rate_limit` | 1–100000 | `10` | Challenges per IPv4 /24 or IPv6 /64 per minute |
+| `verify_limit` | 1–100000 | `30` | Verification attempts per IPv4 /24 or IPv6 /64 per minute |
 | `proxy_mode` | `direct`/`proxy`/`cloudflare` | `direct` | Where the client address comes from |
 | `trusted_proxies` | CIDR list, or `cloudflare` | empty | Required by both proxy modes |
 | `xff_depth` | 1–8 | `1` | Trusted hops, counted from the right |
@@ -248,9 +292,9 @@ abort startup rather than degrade.
 ## Cerberus policy
 
 Set `policy = "cerberus"` to use the admission rules from Cerberus v0.6.0
-(`48691fd`). The default `session` policy preserves the flow above. Both
-policies use this project's SHA-256 solver, HMAC, verification endpoint,
-and cookie names. Cerberus BLAKE3 proofs and JWTs are incompatible.
+(`48691fd`). Both policies use this project's SHA-256 solver, HMAC,
+verification endpoint and cookie names. Cerberus BLAKE3 proofs and JWTs
+are incompatible.
 
 Keep the existing three zones and add these declarations. The sizes are
 examples.
@@ -262,21 +306,27 @@ lua_shared_dict pow_block     2m;
 lua_shared_dict pow_approval 20m;
 ```
 
-Each successful proof grants **eight protected requests within one hour**
-by default. The first page reload spends one use. A signed `s2` cookie
-identifies the approval and solved difficulty. Its fingerprint includes
-the exact resolved IP, User-Agent and Accept-Language. Send the same values
-on challenge, verification and subsequent requests. Switching policies
-requires a new solve. The session settings `bind_mode`, `expire`,
-header suspicion scoring and adaptive difficulty apply only to `session`.
+### Approvals and pending challenges
 
-An issued challenge counts against the client's IP prefix. A correct answer
-retires one pending charge. A wrong answer consumes the challenge and leaves
-the charge pending. When pending challenges **exceed** the limit, the prefix
-is blocked immediately, including verification and requests with approvals.
-The existing bypass list and unguarded locations stay outside this policy.
-The issue and verification rate limits still apply independently. A 429
-does not issue a challenge or increase the pending count.
+An **approval** belongs to a client. Its signed `s2` cookie identifies the
+approval and solved difficulty. The exact resolved IP, User-Agent and
+Accept-Language must stay the same from challenge through verification
+and later requests. Each admitted request spends one use, including
+guarded scripts, images and background API calls. When the budget runs
+out or the approval expires, the client needs a fresh proof.
+
+The **pending count** belongs to an IP prefix. Issuing a challenge adds
+one charge, subject to [step-up deduplication](#per-route-difficulty).
+A correct answer clears the corresponding charge once. An unanswered
+challenge or wrong solution leaves the charge in the pending window.
+
+By default, a prefix can accumulate 128 pending charges in a one-hour
+window. The **129th charge** immediately blocks the prefix for 24 hours.
+The block applies to verification and to guarded requests even when the
+client has an active approval. Bypassed paths and unguarded locations
+remain accessible. The default blocking prefixes are IPv4 /32 and IPv6 /64.
+
+### Cerberus settings
 
 | Option | Default in Cerberus mode | Meaning |
 |---|---|---|
@@ -317,12 +367,10 @@ location /public/ {
 }
 ```
 
-The variable name in `difficulty_var` omits `$`. Only positive decimal integers in signed 64-bit
-range can raise the target. The maximum applies last. An approval at or above
-the target spends one use. A lower, active approval stays usable on easier
-routes. Repeated challenges for the same approval and higher target incur
-one pending charge during the pending window. A block-only location checks
-the blocklist without spending an approval or requiring a challenge.
+The variable name in `difficulty_var` omits `$`. Only positive decimal
+integers in signed 64-bit range can raise the target. The maximum applies
+last. A block-only location checks the blocklist without spending an
+approval or requiring a challenge.
 
 ### State and capacity
 
@@ -354,9 +402,9 @@ Single-threaded throughput is about 4.5M attempts/sec. The expiry window is
 derived from the difficulty, so it always leaves room for a slow device — but
 past roughly 24 bits the wait becomes the visible cost of visiting the site.
 
-Rough guidance: `20` for general traffic, `22`–`24` for an API or while under
-pressure. Prefer turning on `adaptive` over setting a high fixed
-difficulty; it charges more only when there is actually a flood.
+Try 20 bits for general traffic and 22–24 for expensive API routes.
+On session routes without an explicit difficulty, `adaptive` can raise
+the cost when challenge traffic increases.
 
 ## Running behind a proxy
 
@@ -387,9 +435,9 @@ Cloudflare has released.
 
 `bind_mode` decides what a session is tied to.
 
-- **`prefix`** (default) — IPv4 /24, IPv6 /64. A phone moving between Wi-Fi and
-  LTE, or any IPv6 host with privacy extensions, keeps its session. The cost is
-  that a shared NAT shares one.
+- **`prefix`** (default) — IPv4 /24, IPv6 /64. A client can change addresses
+  within the same prefix and keep its session. Moving to a different
+  prefix requires a fresh proof.
 - **`exact`** — full address. Tighter, and it will re-challenge mobile users
   repeatedly.
 - **`none`** — no binding. Rate limiting still counts per network prefix
@@ -397,7 +445,7 @@ Cloudflare has released.
 
 ## Programmatic clients
 
-Anything that does not ask for `text/html` gets JSON instead of a page:
+An API request with `Accept: application/json` receives a challenge like this.
 
 ```json
 {
@@ -413,7 +461,8 @@ Anything that does not ask for `text/html` gets JSON instead of a page:
 
 The `rid` is the fourth dot-separated field of the challenge. Find an
 8-character lowercase-hex nonce such that `sha256(rid || nonce)` starts with
-`bits` zero bits, then:
+`bits` zero bits. Submit the answer to the returned `verify_url`, preserving
+the profile query string if present. This example uses the default profile.
 
 ```sh
 curl -X POST https://example.com/__pow/verify \
@@ -421,7 +470,8 @@ curl -X POST https://example.com/__pow/verify \
      -d '{"challenge":"c1....","nonce":"0004a1f2"}'
 ```
 
-A `204` carries the session cookie. Challenges are single-use.
+A `204` carries the cookie. Send it when retrying the original request.
+Each challenge can be redeemed only once.
 
 ## Operations
 
@@ -469,25 +519,13 @@ port. It checks the fallback dependencies, profile isolation, route maps,
 real solves, concurrent approval spending, block and approval expiry, IPv4
 and IPv6 prefixes, step-ups, replay rejection and connection drops. Run it after rebuilding the bundle.
 
-## What this does and does not do
+## Limitations
 
-It makes unauthenticated traffic cost CPU. That is effective against volume:
-scrapers, credential-stuffing sweeps, layer-7 floods, bulk collection. Under
-the default policy each identity pays once per session lifetime. Cerberus
-mode also limits the number of protected requests per solve.
-
-It is **not**:
-
-- **A defence against a determined targeted attacker.** A botnet of 100k hosts
-  pays 100k times and gets 100k sessions. That is inherent to the scheme; the
-  only lever is a shorter `expire`, which costs real users too.
-- **Bot detection.** The header heuristics adjust difficulty by a few bits and
-  never block. Client-side fingerprinting is collected for logging only and has
-  no effect on verification — an attacker controls that code, so treating it as
-  a control would be theatre.
-- **A WAF.** It gates access; it does not inspect what passes through.
-- **Protection against a stolen session cookie.** Binding to a TLS channel
-  would be needed for that.
+Proof of work raises the CPU cost of collecting pages at scale. Automated
+clients can still solve challenges and distribute the work across hosts.
+Header checks cannot establish that a client is human. A copied cookie
+can still work for a client that matches its binding. Keep application
+authentication, authorization and request filtering in place.
 
 ## Design notes
 
